@@ -8,6 +8,30 @@ Make your own printable land-navigation / hiking maps (PDF, A4 or A3) from real 
 
 You open a local web page, click the map to place the sheet centre, choose the scale and paper, and press **Generate PDF**.
 
+## Example maps: Vodno and Matka, Skopje
+
+Ready-to-print sets made with this pipeline are in [`examples/`](examples/):
+
+| Set | Scale | Sheets | Covers |
+|---|---|---|---|
+| [Vodno hiking map](examples/vodno_hiking_1-10000_3_sheets.pdf) | 1:10 000, A4 portrait | 3 | Sv. Pantelejmon – Krstovar – Sredno Vodno – Markovi Kuli |
+| [Vodno – Matka land nav](examples/vodno_matka_1-25000_2_sheets.pdf) | 1:25 000, A4 landscape | 2 | Matka canyon – Kale – Krstovar – Markovi Kuli |
+
+**1:10 000, centre sheet: Krstovar and Sredno Vodno** (named trails, cable car, parking, springs, 100 m edge ticks)
+
+![Vodno 1:10 000](examples/vodno_10k_krstovar.jpg)
+
+**1:25 000, sheet 1: Matka canyon and Kale**
+
+![Matka 1:25 000](examples/vodno_25k_matka.jpg)
+
+**1:25 000, sheet 2: Krstovar and Sredno Vodno**
+
+![Vodno 1:25 000](examples/vodno_25k_east.jpg)
+
+These example sheets use OSM data from 2023-11-06. The north diagram shows declination for Dec 2026 (5°23′ E; grid ↔ magnetic 92 mils).
+Generate fresh sheets with the app to get current data and today's declination.
+
 ## Install (Fedora)
 
 ```bash
