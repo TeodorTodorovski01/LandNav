@@ -1,0 +1,11 @@
+numpy
+scipy
+matplotlib
+shapely
+pyproj
+rasterio
+osmium
+mgrs
+pygeomag
+fastapi
+uvicorn

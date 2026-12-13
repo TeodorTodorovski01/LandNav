@@ -1,0 +1,28 @@
+"""Command-line map rendering.
+
+    python cli.py --lat 41.9651 --lon 21.3949 --scale 10000 --orient portrait --title "Vodno Krstovar" -o krstovar.pdf
+"""
+import argparse
+import os
+
+from mapmaker.data import Dem, OsmDB
+from mapmaker.render import render
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+if __name__ == '__main__':
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--lat', type=float, required=True)
+    ap.add_argument('--lon', type=float, required=True)
+    ap.add_argument('--scale', type=int, default=25000)
+    ap.add_argument('--paper', default='A4', choices=['A4', 'A3'])
+    ap.add_argument('--orient', default='landscape', choices=['landscape', 'portrait'])
+    ap.add_argument('--title')
+    ap.add_argument('--canopy', type=float, default=5.0, help='metres to lower woods by (DEM sees tree tops); 0 = off')
+    ap.add_argument('-o', '--out', default='map.pdf')
+    a = ap.parse_args()
+    osm = OsmDB(os.path.join(HERE, 'data', 'osm.sqlite'))
+    dem = Dem(os.path.join(HERE, 'data', 'dem'))
+    info = render(a.lat, a.lon, osm, dem, a.out, scale=a.scale, paper=a.paper, orientation=a.orient,
+                  title=a.title, canopy=a.canopy)
+    print(info)

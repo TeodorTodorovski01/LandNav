@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Land-nav map maker</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<style>
+  :root { --bg:#f6f5f1; --ink:#1d1d1b; --muted:#6b6a65; --acc:#b4321e; --line:#d9d6cc; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; color:var(--ink); background:var(--bg);
+         display:grid; grid-template-columns: 320px 1fr; height:100vh; }
+  aside { padding:16px 16px 24px; overflow:auto; border-right:1px solid var(--line); }
+  h1 { font-size:17px; margin:0 0 2px; letter-spacing:.02em; }
+  .sub { color:var(--muted); font-size:12px; margin-bottom:14px; }
+  label { display:block; font-size:12px; color:var(--muted); margin:10px 0 3px; text-transform:uppercase; letter-spacing:.05em; }
+  input, select { width:100%; padding:7px 8px; border:1px solid var(--line); border-radius:6px; background:#fff; font:inherit; }
+  .row { display:flex; gap:8px; } .row > div { flex:1; }
+  button { width:100%; margin-top:14px; padding:10px; font:600 14px system-ui; border:0; border-radius:6px; background:var(--acc); color:#fff; cursor:pointer; }
+  button:disabled { opacity:.55; cursor:wait; }
+  .info { margin-top:10px; font-size:12px; color:var(--muted); }
+  #coords { font-family: ui-monospace, monospace; font-size:12px; }
+  #result img { width:100%; margin-top:12px; border:1px solid var(--line); background:#fff; }
+  #result a { display:inline-block; margin-top:8px; color:var(--acc); font-weight:600; }
+  .hist { margin-top:14px; font-size:12px; } .hist a { color:var(--ink); display:block; padding:2px 0; }
+  #map { height:100vh; }
+  .hint { position:absolute; z-index:500; top:10px; left:50%; transform:translateX(-50%); background:#fff; padding:6px 10px;
+          border-radius:6px; box-shadow:0 1px 4px #0003; font-size:12px; pointer-events:none; }
+  @media (max-width: 800px) { body { grid-template-columns:1fr; grid-template-rows:auto 60vh; } #map { height:60vh; } }
+</style>
+</head>
+<body>
+<aside>
+  <h1>Land-nav map maker</h1>
+  <div class="sub">Click the map to place the sheet centre, then generate a printable PDF.</div>
+
+  <label>Title</label>
+  <input id="title" placeholder="e.g. Vodno – Krstovar">
+
+  <div class="row">
+    <div><label>Scale</label>
+      <select id="scale">
+        <option value="10000">1 : 10 000</option>
+        <option value="15000">1 : 15 000</option>
+        <option value="20000">1 : 20 000</option>
+        <option value="25000" selected>1 : 25 000</option>
+        <option value="50000">1 : 50 000</option>
+      </select></div>
+    <div><label>Paper</label>
+      <select id="paper"><option>A4</option><option>A3</option></select></div>
+  </div>
+  <div class="row">
+    <div><label>Orientation</label>
+      <select id="orient"><option value="landscape">Landscape</option><option value="portrait">Portrait</option></select></div>
+    <div><label>Tree correction (m)</label>
+      <input id="canopy" type="number" value="5" min="0" max="20" step="1"></div>
+  </div>
+
+  <label>Centre</label>
+  <div id="coords">—</div>
+  <div class="info" id="size"></div>
+
+  <button id="go" disabled>Generate PDF</button>
+  <div class="info" id="status"></div>
+  <div id="result"></div>
+  <div class="hist" id="hist"></div>
+</aside>
+<div style="position:relative">
+  <div id="map"></div>
+  <div class="hint">Click to set the centre · drag the marker to adjust</div>
+</div>
+<script>
+const map = L.map('map').setView([41.966, 21.395], 13);
+const topo = L.tileLayer('https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png',
+  { maxZoom: 17, attribution: '© OpenStreetMap contributors, SRTM | © OpenTopoMap (CC-BY-SA)' }).addTo(map);
+const osmT = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+  { maxZoom: 19, attribution: '© OpenStreetMap contributors' });
+L.control.layers({ 'Topographic': topo, 'OpenStreetMap': osmT }).addTo(map);
+L.control.scale({ imperial: false }).addTo(map);
+
+let centre = null, marker = null, frame = null, timer = null;
+const $ = id => document.getElementById(id);
+const params = () => ({ scale: +$('scale').value, paper: $('paper').value, orientation: $('orient').value });
+
+function setCentre(ll) {
+  centre = ll;
+  if (!marker) {
+    marker = L.marker(ll, { draggable: true }).addTo(map);
+    marker.on('drag', e => setCentre(e.target.getLatLng()));
+  } else marker.setLatLng(ll);
+  $('coords').textContent = `${ll.lat.toFixed(5)}° N, ${ll.lng.toFixed(5)}° E`;
+  $('go').disabled = false;
+  clearTimeout(timer); timer = setTimeout(updateFrame, 120);
+}
+
+async function updateFrame() {
+  if (!centre) return;
+  const p = params();
+  const q = new URLSearchParams({ lat: centre.lat, lon: centre.lng, ...p });
+  const r = await fetch('/api/footprint?' + q);
+  const j = await r.json();
+  if (frame) frame.remove();
+  frame = L.polygon(j.corners, { color: '#b4321e', weight: 2, fillOpacity: 0.06 }).addTo(map);
+  $('size').textContent = `Sheet covers ${(j.width_m / 1000).toFixed(2)} × ${(j.height_m / 1000).toFixed(2)} km`;
+}
+
+map.on('click', e => setCentre(e.latlng));
+['scale', 'paper', 'orient'].forEach(id => $(id).addEventListener('change', updateFrame));
+
+$('go').addEventListener('click', async () => {
+  $('go').disabled = true; $('status').textContent = 'Rendering… (first map in a new area also downloads elevation tiles)';
+  $('result').innerHTML = '';
+  const body = { lat: centre.lat, lon: centre.lng, ...params(), title: $('title').value || null, canopy: +$('canopy').value };
+  try {
+    const r = await fetch('/api/render', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.detail || r.statusText);
+    $('status').textContent = `Done. Declination ${j.declination}° · grid↔magnetic ${j.grid_mag_mils} mils · OSM data ${j.osm_date}`;
+    $('result').innerHTML = `<a href="${j.pdf}" target="_blank">Open PDF</a><a href="${j.png}" target="_blank" style="margin-left:14px">PNG preview</a><img src="${j.png}">`;
+    const h = document.createElement('a'); h.href = j.pdf; h.target = '_blank';
+    h.textContent = `${body.title || 'map'} · 1:${body.scale} · ${centre.lat.toFixed(3)}, ${centre.lng.toFixed(3)}`;
+    $('hist').prepend(h);
+  } catch (e) {
+    $('status').textContent = 'Error: ' + e.message;
+  }
+  $('go').disabled = false;
+});
+</script>
+</body>
+</html>
