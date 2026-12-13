@@ -9,3 +9,4 @@ mgrs
 pygeomag
 fastapi
 uvicorn
+fitdecode

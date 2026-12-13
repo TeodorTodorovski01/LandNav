@@ -15,8 +15,19 @@ Makes printable military-style land-nav / hiking maps (vector PDF, A4/A3) from r
 ## Layout
 - `mapmaker/render.py`: `layout()` computes the sheet frame (UTM, centred on lat/lon). `render()` draws the whole sheet (matplotlib → PDF + PNG).
   Symbol offsets are written in metres at 1:25 000 and scaled by `K = scale/25000`. Paper margins: `SIDE, BAND, TOP`.
-  Contour interval is 10 m up to 1:30 000, otherwise 20 m. The legend, north diagram and grid ref sit in the bottom band (46 mm).
+  Contour interval is 10 m up to 1:30 000, otherwise 20 m. Each sheet is 2 PDF pages: front = map + one info row
+  (short name, scale bar, GMA); back = full name, legend, north diagram, grid-ref how-to, credits. Front ink must stay
+  >= 6 mm from the paper edge (else print dialogs "fit to page" and the scale breaks). `render(sheets=[(col,row)...])`
+  makes a series in one PDF; neighbours overlap 1 cm; front shows a small sheet-layout diagram, back an overview map
+  of all sheets (current one highlighted) and printing notes. Options: fields, fences, mono (B&W palette), checkpoints,
+  magnorth (magnetic-north lines), tracks (user GPS tracks). Sheet numbers = matrix order over the series' bounding box
+  (`sheet_numbers`). 2+ checkpoints add a last 'route card' page (legs in mils, climb).
+  Trail pages: after each sheet's back, height profiles of the trails on it (your tracks, OSM marked routes, named
+  paths >= 500 m on the sheet): on-sheet part solid, rest grey with the sheet number it is on. Padded with a blank page
+  to an even count so duplex printing stays aligned (`_trail_data` once per series, `_trail_page` per page).
 - `mapmaker/data.py`: OSM import/query and DEM tile download/merge/sampling.
+- `mapmaker/tracks.py`: read GPX / FIT (also .gz, .zip from Garmin Connect / Strava exports). Tracks live only in
+  the browser and the render request; never stored on disk (personal location data).
 - `mapmaker/geo.py`: projections, MGRS, declination, Macedonian Cyrillic→Latin transliteration.
 - `app.py`: FastAPI. `GET /api/footprint`, `POST /api/render`, serves `static/index.html` (Leaflet: click to place the sheet, red rectangle = exact footprint).
 - `cli.py`: command-line render.
@@ -31,7 +42,7 @@ Makes printable military-style land-nav / hiking maps (vector PDF, A4/A3) from r
 ## Status / next steps
 - Not yet tested against real downloads from Geofabrik / AWS. The chat environment had no internet, so it was tested with a stand-in DEM.
   First job: `python setup_data.py`, then render a Vodno sheet and check it.
-- Ideas: multi-sheet series button in the UI, magnetic-north lines option, 5 m contours at 1:10k, GPX track overlay.
+- Ideas: printed romer scale, steep-slope shading, 5 m contours at 1:10k.
 
 ## Run
 ```bash
@@ -39,4 +50,5 @@ python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\act
 pip install -r requirements.txt
 python setup_data.py
 python app.py    # http://127.0.0.1:8000
+python tests/test_render.py   # ~1 min; render part needs the data from setup_data.py
 ```

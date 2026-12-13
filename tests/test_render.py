@@ -1,0 +1,105 @@
+"""Checks for the map renderer.  Run:  python tests/test_render.py   (pytest also finds these)
+
+The render test needs data/osm.sqlite and the DEM (python setup_data.py); without them it is skipped.
+"""
+import os
+import re
+import sys
+import tempfile
+
+import numpy as np
+from PIL import Image
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+from mapmaker.render import layout, render, sheet_numbers, short_name  # noqa: E402
+from mapmaker.tracks import read_track, semicircles  # noqa: E402
+
+LAT, LON = 41.9651, 21.3949          # Krstovar, Vodno
+HAVE_DATA = os.path.exists(os.path.join(ROOT, 'data', 'osm.sqlite'))
+
+
+def edge_mm(png, dpi=130):
+    """Blank paper (mm) between the ink and each edge: left, right, top, bottom."""
+    ink = np.asarray(Image.open(png).convert('L')) < 250
+    ys, xs = np.where(ink); h, w = ink.shape
+    return [v / dpi * 25.4 for v in (xs.min(), w - 1 - xs.max(), ys.min(), h - 1 - ys.max())]
+
+
+def test_short_name():
+    assert short_name('Vodno Krstovar West 2') == 'VKW2'
+    assert short_name('Водно Крстовар Запад 3') == 'ВКЗ3'
+    assert short_name('Exactly15chars!') == 'EXACTLY15CHARS!'       # 15 characters: kept as is
+    assert short_name('  vodno  ') == 'VODNO'
+
+
+GPX = b"""<?xml version="1.0"?>
+<gpx version="1.1" xmlns="http://www.topografix.com/GPX/1/1"><trk><name>Krstovar loop</name>
+<trkseg><trkpt lat="41.9640" lon="21.3930"/><trkpt lat="41.9645" lon="21.3940"/><trkpt lat="41.9650" lon="21.3948"/></trkseg>
+<trkseg><trkpt lat="41.9600" lon="21.3900"/><trkpt lat="41.9605" lon="21.3905"/></trkseg></trk></gpx>"""
+
+
+def test_sheet_numbers():
+    assert sheet_numbers([(0, 0), (1, 0), (0, -1), (1, -1)]) == [1, 2, 3, 4]          # 2 x 2
+    assert sheet_numbers([(0, 0), (0, -1), (1, -1)]) == [1, 3, 4]                      # empty top-right keeps 2
+    assert sheet_numbers([(-1, 0), (0, 0), (1, 0)]) == [1, 2, 3]
+
+
+def test_read_gpx_gz_zip():
+    import gzip, io, zipfile
+    zbuf = io.BytesIO()
+    with zipfile.ZipFile(zbuf, 'w') as z:
+        z.writestr('activity_123.gpx', GPX)
+    for data, fname in ((GPX, 'a.gpx'), (gzip.compress(GPX), 'a.gpx.gz'), (zbuf.getvalue(), 'a.zip')):
+        t = read_track(data, fname)
+        assert t['name'] == 'Krstovar loop' and len(t['segs']) == 2, (fname, t)
+        assert t['segs'][0][0] == [41.964, 21.393]
+        assert 0.1 < t['km'] < 0.3, t['km']                 # the two segments only, not the gap between them
+    assert semicircles(2 ** 31) == 180
+
+
+def test_neighbour_sheets_line_up():
+    for scale, orient in ((10000, 'portrait'), (25000, 'landscape')):
+        a = layout(LAT, LON, scale, 'A4', orient)
+        ov = scale / 100                                            # 1 cm of paper
+        east, south = layout(LAT, LON, scale, 'A4', orient, 1, 0), layout(LAT, LON, scale, 'A4', orient, 0, -1)
+        assert east['E0'] - a['E0'] == (a['E1'] - a['E0']) - ov and east['N0'] == a['N0']
+        assert a['N0'] - south['N0'] == (a['N1'] - a['N0']) - ov and south['E0'] == a['E0']
+
+
+def test_render_series():
+    if not HAVE_DATA:
+        print('  skipped: no data (run python setup_data.py)')
+        return
+    from mapmaker.data import Dem, OsmDB
+    osm, dem = OsmDB(os.path.join(ROOT, 'data', 'osm.sqlite')), Dem(os.path.join(ROOT, 'data', 'dem'))
+    out = tempfile.mkdtemp()
+    cases = [  # scale, orientation, mono, sheets
+        (10000, 'portrait', False, [(0, 0), (1, 0), (0, -1), (1, -1)]),
+        (25000, 'landscape', True, [(0, 0), (0, 1)]),
+    ]
+    for scale, orient, mono, sheets in cases:
+        pdf = os.path.join(out, f'{scale}{orient}.pdf')
+        info = render(LAT, LON, osm, dem, pdf, scale=scale, orientation=orient, title='Vodno Krstovar Test Sheet 7',
+                      fields=True, fences=True, mono=mono, sheets=sheets, magnorth=True,  # every option: legend fits
+                      tracks=[read_track(GPX, 'a.gpx')],
+                      checkpoints=[(41.9640, 21.3930), (41.9660, 21.3990), (41.90, 21.30)])   # 3rd is off every sheet
+        pages = len(re.findall(rb'/Type\s*/Page(?!s)', open(pdf, 'rb').read()))
+        assert pages == info['pages'] and pages % 2 == 1, pages      # sheets keep even page counts, + route card
+        assert info['trails_png'], 'the GPS track crosses sheet 1: it needs a trail page'
+        assert len(info['pngs']) == len(sheets)
+        assert [c['n'] for c in info['checkpoints']] == [1, 2]
+        for png in info['pngs'] + [info['back_png'], info['route_png'], info['trails_png']]:
+            # closer than 6 mm and print dialogs shrink the page, which breaks the scale
+            assert min(edge_mm(png)) >= 6, (png, edge_mm(png))
+            if mono:
+                rgb = np.asarray(Image.open(png).convert('RGB')).astype(int)
+                assert np.abs(np.diff(rgb, axis=2)).max() <= 2, f'colour left in B&W: {png}'
+        print(f'  1:{scale} {orient} {"B&W" if mono else "colour"} x{len(sheets)}: ok  ({out})')
+
+
+if __name__ == '__main__':
+    for name, fn in list(globals().items()):
+        if name.startswith('test_'):
+            print(name); fn()
+    print('all passed')

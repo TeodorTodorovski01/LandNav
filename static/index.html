@@ -24,6 +24,10 @@
   #result img { width:100%; margin-top:12px; border:1px solid var(--line); background:#fff; }
   #result a { display:inline-block; margin-top:8px; color:var(--acc); font-weight:600; }
   .hist { margin-top:14px; font-size:12px; } .hist a { color:var(--ink); display:block; padding:2px 0; }
+  label.ck { display:flex; gap:7px; align-items:center; margin:5px 0; text-transform:none; letter-spacing:0; font-size:13px; color:var(--ink); }
+  label.ck input { width:auto; margin:0; }
+  button.ghost { background:none; color:var(--acc); border:1px solid var(--line); padding:6px; margin-top:6px; font-weight:500; }
+  #cps { font-family: ui-monospace, monospace; }
   #map { height:100vh; }
   .hint { position:absolute; z-index:500; top:10px; left:50%; transform:translateX(-50%); background:#fff; padding:6px 10px;
           border-radius:6px; box-shadow:0 1px 4px #0003; font-size:12px; pointer-events:none; }
@@ -35,8 +39,9 @@
   <h1>Land-nav map maker</h1>
   <div class="sub">Click the map to place the sheet centre, then generate a printable PDF.</div>
 
-  <label>Title</label>
-  <input id="title" placeholder="e.g. Vodno – Krstovar">
+  <label>Map name (title + file name)</label>
+  <input id="title" placeholder="e.g. Vodno – Krstovar" required>
+  <div class="info" id="shortnm"></div>
 
   <div class="row">
     <div><label>Scale</label>
@@ -57,6 +62,36 @@
       <input id="canopy" type="number" value="5" min="0" max="20" step="1"></div>
   </div>
 
+  <label>Extras</label>
+  <label class="ck"><input type="checkbox" id="fields"> Open fields / meadows</label>
+  <label class="ck"><input type="checkbox" id="fences"> Fences &amp; walls (1:30 000 and larger)</label>
+  <label class="ck"><input type="checkbox" id="mono"> Black &amp; white print</label>
+  <label class="ck"><input type="checkbox" id="magnorth"> Magnetic-north lines</label>
+
+  <label>Sheets (click one to select it)</label>
+  <div class="row">
+    <button type="button" class="ghost" data-d="-1,0">+ West</button>
+    <button type="button" class="ghost" data-d="1,0">+ East</button>
+  </div>
+  <div class="row">
+    <button type="button" class="ghost" data-d="0,1">+ North</button>
+    <button type="button" class="ghost" data-d="0,-1">+ South</button>
+  </div>
+  <button id="rmsheet" class="ghost" type="button">Remove selected sheet</button>
+
+  <label>Checkpoints (right-click the map)</label>
+  <div id="cps" class="info">none</div>
+  <div class="row">
+    <button id="clearcp" class="ghost" type="button">Clear checkpoints</button>
+    <button id="cpgpx" class="ghost" type="button">Checkpoints → GPX</button>
+  </div>
+
+  <label>My tracks (GPX / FIT / ZIP)</label>
+  <input type="file" id="trkfile" multiple accept=".gpx,.fit,.zip,.gz">
+  <div class="info">Garmin Connect (web): open an activity → ⚙ → <i>Export to GPX</i> or <i>Export Original</i> (.zip).
+    Strava: activity → ⋯ → <i>Export GPX</i>. Files stay on this computer; nothing is saved.</div>
+  <div id="trklist" class="info"></div>
+
   <label>Centre</label>
   <div id="coords">—</div>
   <div class="info" id="size"></div>
@@ -68,7 +103,7 @@
 </aside>
 <div style="position:relative">
   <div id="map"></div>
-  <div class="hint">Click to set the centre · drag the marker to adjust</div>
+  <div class="hint">Click to set the centre · drag the marker to move all sheets · right-click adds a checkpoint</div>
 </div>
 <script>
 const map = L.map('map').setView([41.966, 21.395], 13);
@@ -79,7 +114,19 @@ const osmT = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',
 L.control.layers({ 'Topographic': topo, 'OpenStreetMap': osmT }).addTo(map);
 L.control.scale({ imperial: false }).addTo(map);
 
-let centre = null, marker = null, frame = null, timer = null;
+let centre = null, marker = null, frames = [], timer = null;
+let sheets = [{ c: 0, r: 0 }], sel = 0;          // c, r = sheet offsets east / north of the start sheet
+// sheet numbers as in the PDF (mapmaker/render.py sheet_numbers): read the grid like a matrix, row by row
+function sheetNo(i) {
+  const c0 = Math.min(...sheets.map(s => s.c)), r1 = Math.max(...sheets.map(s => s.r));
+  const ncols = Math.max(...sheets.map(s => s.c)) - c0 + 1;
+  return (r1 - sheets[i].r) * ncols + (sheets[i].c - c0) + 1;
+}
+function shortName(s) {   // same rule as mapmaker/render.py short_name()
+  s = s.trim();
+  if (s.length <= 15) return s.toUpperCase();
+  return (s.match(/\d+|\p{L}+/gu) || []).map(w => /^\d+$/.test(w) ? w : w[0]).join('').toUpperCase();
+}
 const $ = id => document.getElementById(id);
 const params = () => ({ scale: +$('scale').value, paper: $('paper').value, orientation: $('orient').value });
 
@@ -97,27 +144,111 @@ function setCentre(ll) {
 async function updateFrame() {
   if (!centre) return;
   const p = params();
-  const q = new URLSearchParams({ lat: centre.lat, lon: centre.lng, ...p });
-  const r = await fetch('/api/footprint?' + q);
-  const j = await r.json();
-  if (frame) frame.remove();
-  frame = L.polygon(j.corners, { color: '#b4321e', weight: 2, fillOpacity: 0.06 }).addTo(map);
-  $('size').textContent = `Sheet covers ${(j.width_m / 1000).toFixed(2)} × ${(j.height_m / 1000).toFixed(2)} km`;
+  const fps = await Promise.all(sheets.map(s => fetch('/api/footprint?' + new URLSearchParams(
+    { lat: centre.lat, lon: centre.lng, ...p, col: s.c, row: s.r })).then(r => r.json())));
+  frames.forEach(f => f.remove()); frames = [];
+  fps.forEach((j, i) => {
+    // one sheet: clicks go through to the map (move centre); a series: click a sheet to select it
+    const f = L.polygon(j.corners, { color: '#b4321e', weight: i === sel ? 3 : 1.5, fillOpacity: i === sel ? 0.12 : 0.04,
+                                     interactive: sheets.length > 1 }).addTo(map);
+    if (sheets.length > 1) f.bindTooltip(String(sheetNo(i)), { permanent: true, direction: 'center' });
+    f.on('click', e => { L.DomEvent.stopPropagation(e); sel = i; updateFrame(); });   // select, don't move the centre
+    frames.push(f);
+  });
+  const j = fps[0];
+  $('size').textContent = `${sheets.length} sheet${sheets.length > 1 ? 's' : ''}, each ${(j.width_m / 1000).toFixed(2)} × ${(j.height_m / 1000).toFixed(2)} km`;
 }
 
 map.on('click', e => setCentre(e.latlng));
+$('title').addEventListener('input', () => {
+  const v = $('title').value.trim();
+  $('shortnm').textContent = v ? `Front label: ${shortName(v)}` : '';
+});
+document.querySelectorAll('[data-d]').forEach(b => b.addEventListener('click', () => {
+  const [dc, dr] = b.dataset.d.split(',').map(Number), s = sheets[sel], n = { c: s.c + dc, r: s.r + dr };
+  if (!centre || sheets.length >= 9 || Math.abs(n.c) > 4 || Math.abs(n.r) > 4 || sheets.some(x => x.c === n.c && x.r === n.r)) return;
+  sheets.push(n); sel = sheets.length - 1; updateFrame();
+}));
+$('rmsheet').addEventListener('click', () => {    // the start sheet stays
+  if (sel === 0) return;
+  sheets.splice(sel, 1); sel = 0; updateFrame();
+});
+
+let cps = [];
+function drawCps(refs) {    // refs = answer key from the server after a render
+  $('cps').innerHTML = !cps.length ? 'none' : cps.map((c, i) => {
+    const r = refs && refs.find(x => x.n === i + 1);
+    const where = r && sheets.length > 1 ? `  (sheet ${r.sheets.join(', ')})` : '';
+    return `${i + 1}.  ${r ? r.ref + where : refs ? 'off sheet' : c.ll.lat.toFixed(5) + ', ' + c.ll.lng.toFixed(5)}`;
+  }).join('<br>');
+}
+map.on('contextmenu', e => {
+  if (cps.length >= 30) return;
+  const m = L.circleMarker(e.latlng, { radius: 9, color: '#c8188c', weight: 2, fill: false }).addTo(map)
+    .bindTooltip(String(cps.length + 1), { permanent: true, direction: 'right' });
+  cps.push({ ll: e.latlng, m }); drawCps();
+});
+$('clearcp').addEventListener('click', () => { cps.forEach(c => c.m.remove()); cps = []; drawCps(); });
+$('cpgpx').addEventListener('click', () => {   // waypoints + a track through them, for Garmin Connect "Import course"
+  if (!cps.length) return;
+  const esc = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const name = esc($('title').value.trim() || 'Checkpoints');
+  const pt = (tag, c, i) => `<${tag} lat="${c.ll.lat.toFixed(6)}" lon="${c.ll.lng.toFixed(6)}">${tag === 'wpt' ? `<name>CP${i + 1}</name>` : ''}</${tag}>`;
+  const gpx = `<?xml version="1.0" encoding="UTF-8"?>\n<gpx version="1.1" creator="LandNav" xmlns="http://www.topografix.com/GPX/1/1">\n`
+    + cps.map((c, i) => pt('wpt', c, i)).join('\n')
+    + `\n<trk><name>${name}</name><trkseg>${cps.map((c, i) => pt('trkpt', c, i)).join('')}</trkseg></trk>\n</gpx>\n`;
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([gpx], { type: 'application/gpx+xml' }));
+  a.download = `${($('title').value.trim() || 'checkpoints').replace(/[^\p{L}\p{N}_-]+/gu, '_')}_checkpoints.gpx`;
+  a.click(); URL.revokeObjectURL(a.href);
+});
+
+let tracks = [];      // {name, km, segs, line}: only in this page, never stored
+function drawTracks() {
+  $('trklist').innerHTML = '';
+  tracks.forEach((t, i) => {
+    const d = document.createElement('div');
+    d.textContent = `${t.name} · ${t.km} km `;
+    const x = document.createElement('a'); x.href = '#'; x.textContent = '✕ remove';
+    x.onclick = e => { e.preventDefault(); t.line.remove(); tracks.splice(i, 1); drawTracks(); };
+    d.appendChild(x); $('trklist').appendChild(d);
+  });
+}
+$('trkfile').addEventListener('change', async () => {
+  for (const f of $('trkfile').files) {
+    $('status').textContent = `Reading ${f.name}…`;
+    try {
+      const r = await fetch('/api/track?name=' + encodeURIComponent(f.name), { method: 'POST', body: f });
+      const j = await r.json();
+      if (!r.ok) throw new Error(j.detail || r.statusText);
+      j.line = L.polyline(j.segs, { color: '#7b2cbf', weight: 3, opacity: 0.8 }).addTo(map).bindTooltip(j.name);
+      tracks.push(j);
+      map.fitBounds(j.line.getBounds(), { maxZoom: 15 });
+      $('status').textContent = '';
+    } catch (e) { $('status').textContent = 'Error: ' + e.message; }
+  }
+  $('trkfile').value = ''; drawTracks();
+});
 ['scale', 'paper', 'orient'].forEach(id => $(id).addEventListener('change', updateFrame));
 
 $('go').addEventListener('click', async () => {
+  if (!$('title').value.trim()) { $('status').textContent = 'Give the map a name first.'; $('title').focus(); return; }
   $('go').disabled = true; $('status').textContent = 'Rendering… (first map in a new area also downloads elevation tiles)';
   $('result').innerHTML = '';
-  const body = { lat: centre.lat, lon: centre.lng, ...params(), title: $('title').value || null, canopy: +$('canopy').value };
+  const body = { lat: centre.lat, lon: centre.lng, ...params(), title: $('title').value.trim(), canopy: +$('canopy').value,
+    fields: $('fields').checked, fences: $('fences').checked, mono: $('mono').checked,
+    checkpoints: cps.map(c => [c.ll.lat, c.ll.lng]), sheets: sheets.map(s => [s.c, s.r]),
+    tracks: tracks.map(t => ({ name: t.name, segs: t.segs })), magnorth: $('magnorth').checked };
   try {
     const r = await fetch('/api/render', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     const j = await r.json();
     if (!r.ok) throw new Error(j.detail || r.statusText);
+    drawCps(j.checkpoints);
     $('status').textContent = `Done. Declination ${j.declination}° · grid↔magnetic ${j.grid_mag_mils} mils · OSM data ${j.osm_date}`;
-    $('result').innerHTML = `<a href="${j.pdf}" target="_blank">Open PDF</a><a href="${j.png}" target="_blank" style="margin-left:14px">PNG preview</a><img src="${j.png}">`;
+    $('result').innerHTML = `<a href="${j.pdf}" target="_blank">Open PDF (front + back)</a><a href="${j.back_png}" target="_blank" style="margin-left:14px">Back page</a>`
+      + (j.route_png ? `<a href="${j.route_png}" target="_blank" style="margin-left:14px">Route card</a>` : '')
+      + (j.trails_png ? `<a href="${j.trails_png}" target="_blank" style="margin-left:14px">Trail profiles</a>` : '')
+      + j.pngs.map(p => `<img src="${p}">`).join('');
     const h = document.createElement('a'); h.href = j.pdf; h.target = '_blank';
     h.textContent = `${body.title || 'map'} · 1:${body.scale} · ${centre.lat.toFixed(3)}, ${centre.lng.toFixed(3)}`;
     $('hist').prepend(h);

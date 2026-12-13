@@ -1,32 +1,56 @@
-"""Render one land-navigation map sheet (PDF + PNG preview) from OSM + Copernicus DEM."""
+"""Render land-navigation map sheets (2-page PDF per sheet: map front + info back, PNG previews)
+from OSM + Copernicus DEM."""
 import datetime as dt
 import math
+import re
 
 import numpy as np
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import matplotlib.patheffects as pe
+from matplotlib.backends.backend_pdf import PdfPages
 from matplotlib.collections import LineCollection
 from matplotlib.patches import PathPatch, Polygon as MPoly, Rectangle
 from matplotlib.path import Path
 from scipy.ndimage import gaussian_filter, maximum_filter
-from shapely.geometry import LineString, box, shape
+from shapely.geometry import LineString, MultiLineString, box, shape
+from shapely.ops import linemerge
 
 from .geo import Grid, declination, deg_min, latin, mgrs, mils
 
 plt.rcParams.update({'font.family': ['Liberation Sans Narrow', 'DejaVu Sans'],
                      'pdf.fonttype': 42, 'hatch.linewidth': 0.35})
 PAPER = {'A4': (210, 297), 'A3': (297, 420)}
-SIDE, BAND, TOP = 17, 46, 17          # paper margins (mm)
+# front-page margins (mm). All ink stays >= 6 mm from the paper edge: closer and print dialogs switch
+# to "fit to page", which shrinks the sheet and breaks the 1 km = N mm scale.
+SIDE, BAND, TOP = 13, 17, 11
+OVERLAP_MM = 10                       # neighbouring sheets share 1 cm of paper
 
-C_WOOD, C_SCRUB, C_BUILT, C_CONT, C_WATER = '#c4e3a6', '#e3f0d0', '#ecdcd2', '#a15c25', '#1f78c8'
+COLOR = dict(wood='#c4e3a6', scrub='#e3f0d0', scrub_ec='#8fbf6a', orch_ec='#6aa84f', built='#ecdcd2', built_ec='none',
+             built_hatch=None, open='#f7f0c4', open_ec='none', cont='#a15c25', water='#1f78c8', water_fill='#a6d4f2',
+             water_hatch=None, route='#e0201b', r1='#e8473a', r2='#f6a54a', r3='#ffe680', latlon='#1f5fbf',
+             info='#f5d000', picnic='#2d6a1f', park='#1f5fbf', trail='#7a1a10', cp='#c8188c', hl='#b4321e', track='#7b2cbf', shade=1.0)
+# black & white print: tell areas apart by pattern and lines by width/dash, not by shade alone
+MONO = dict(wood='#dcdcdc', scrub='white', scrub_ec='#555', orch_ec='#555', built='white', built_ec='#999',
+            built_hatch='////', open='white', open_ec='#999', cont='#8c8c8c', water='#555', water_fill='white',
+            water_hatch='-----', route='#808080', r1='#808080', r2='#b4b4b4', r3='#e6e6e6', latlon='#444',
+            info='white', picnic='black', park='black', trail='#222', cp='black', hl='black', track='#555', shade=0.6)
 HALO = [pe.withStroke(linewidth=1.7, foreground='white')]
 HALO_S = [pe.withStroke(linewidth=1.2, foreground='white')]
 
 
-def layout(lat, lon, scale=25000, paper='A4', orientation='landscape'):
-    """Sheet geometry: UTM frame (metres) centred on lat/lon and its corners in lat/lon."""
+def short_name(name):
+    """Front-page label: names over 15 characters become initials, numbers kept whole ('Vodno Krstovar West 2' -> 'VKW2')."""
+    name = name.strip()
+    if len(name) <= 15:
+        return name.upper()
+    return ''.join(w if w.isdigit() else w[0] for w in re.findall(r'\d+|[^\W\d_]+', name)).upper()
+
+
+def layout(lat, lon, scale=25000, paper='A4', orientation='landscape', col=0, row=0):
+    """Sheet geometry: UTM frame (metres) and its corners in lat/lon. Sheet (0, 0) is centred on lat/lon;
+    (col, row) is that many sheets east/north of it, overlapping by OVERLAP_MM, always in the base sheet's zone."""
     pw, ph = PAPER[paper]
     if orientation == 'landscape':
         pw, ph = ph, pw
@@ -34,7 +58,9 @@ def layout(lat, lon, scale=25000, paper='A4', orientation='landscape'):
     g = Grid(lat, lon)
     ec, nc = g.fwd.transform(lon, lat)
     w_m, h_m = round(fw_mm * scale / 1000 / 10) * 10, round(fh_mm * scale / 1000 / 10) * 10
-    e0, n0 = round((ec - w_m / 2) / 10) * 10, round((nc - h_m / 2) / 10) * 10
+    ov = OVERLAP_MM * scale / 1000
+    e0 = round((ec - w_m / 2) / 10) * 10 + col * (w_m - ov)
+    n0 = round((nc - h_m / 2) / 10) * 10 + row * (h_m - ov)
     corners = [g.inv.transform(e, n) for e, n in ((e0, n0), (e0 + w_m, n0), (e0 + w_m, n0 + h_m), (e0, n0 + h_m))]
     return dict(grid=g, E0=e0, E1=e0 + w_m, N0=n0, N1=n0 + h_m, PW=pw, PH=ph, scale=scale,
                 MW=w_m / scale * 1000, MH=h_m / scale * 1000, corners=[[la, lo] for lo, la in corners])
@@ -44,16 +70,359 @@ def _polys(g):
     return [g['coordinates']] if g['type'] == 'Polygon' else g['coordinates'] if g['type'] == 'MultiPolygon' else []
 
 
+def _shade(H, RES, strength=1.0):
+    """Hillshade as a dark RGBA overlay (light from the north-west)."""
+    dzdx = np.gradient(H, RES, axis=1); dzdy = np.gradient(H, RES, axis=0)
+    slope = np.arctan(np.hypot(dzdx, dzdy)); aspect = np.arctan2(-dzdx, dzdy)
+    az, alt = math.radians(315), math.radians(45)
+    shade = np.sin(alt) * np.cos(slope) + np.cos(alt) * np.sin(slope) * np.cos(az - math.pi / 2 - aspect)
+    rgba = np.zeros(H.shape + (4,)); rgba[..., :3] = 0.18
+    rgba[..., 3] = np.clip((0.80 - shade) * 0.42, 0, 0.30) * strength
+    return rgba
+
+
+def _fill(ax, rl, **kw):
+    """Polygons (list of ring lists, in map units) as one patch."""
+    verts, codes = [], []
+    for rings in rl:
+        for r in rings:
+            verts.append(r); codes.append(np.r_[Path.MOVETO, np.full(len(r) - 2, Path.LINETO), Path.CLOSEPOLY])
+    if verts:
+        ax.add_patch(PathPatch(Path(np.concatenate(verts), np.concatenate(codes)), **kw))
+
+
+def _index(A, x0, yc, series, labels, cur, aspect, hl, max_h=6.0, max_w=20.0):
+    """Sheet layout diagram in paper mm on axes A, the current sheet filled. Returns its right edge (mm)."""
+    cs, rs = [c for c, _ in series], [r for _, r in series]
+    nc, nr = max(cs) - min(cs) + 1, max(rs) - min(rs) + 1
+    h = min(max_h / nr, max_w / nc / aspect); w = h * aspect
+    top = yc + nr * h / 2
+    for k, (c, r) in zip(labels, series):
+        x, y = x0 + (c - min(cs)) * w, top - (max(rs) - r + 1) * h
+        A.add_patch(Rectangle((x, y), w, h, fc=hl if k == cur else 'white', ec='black', lw=0.4))
+        if h >= 2.4:
+            A.text(x + w / 2, y + h / 2, str(k), fontsize=4, ha='center', va='center', color='white' if k == cur else 'black')
+    return x0 + nc * w
+
+
+def _overview_data(G, frames, osm, dem):
+    """Small-scale data for the series overview on the back: relief, woods, water, main roads, places."""
+    E0, E1 = min(f[0] for f in frames), max(f[1] for f in frames)
+    N0, N1 = min(f[2] for f in frames), max(f[3] for f in frames)
+    pad = 0.04 * max(E1 - E0, N1 - N0)
+    E0, E1, N0, N1 = E0 - pad, E1 + pad, N0 - pad, N1 + pad
+    RES = max(E1 - E0, N1 - N0) / 500
+    GE, GN = np.meshgrid(np.arange(E0, E1 + RES, RES), np.arange(N0, N1 + RES, RES))
+    lo, la = G.inv.transform(GE.ravel(), GN.ravel())
+    H = gaussian_filter(dem.sample(np.asarray(lo), np.asarray(la)).reshape(GE.shape), 1.0)
+    d = dict(ext=(E0, E1, N0, N1), H=H, RES=RES, wood=[], scrub=[], water=[], roads=[], rivers=[], places=[])
+
+    def fwd(c):
+        a = np.asarray(c, float); x, y = G.fwd.transform(a[:, 0], a[:, 1]); return np.column_stack([x, y])
+    lo_c, la_c = G.inv.transform([E0, E1, E0, E1], [N0, N0, N1, N1])
+    for f in osm.query(min(lo_c), min(la_c), max(lo_c), max(la_c)):
+        p, g = f['properties'], f['geometry']
+        if g['type'] in ('Polygon', 'MultiPolygon'):
+            k = 'wood' if p.get('landuse') == 'forest' or p.get('natural') == 'wood' else \
+                'scrub' if p.get('natural') in ('scrub', 'heath') else \
+                'water' if p.get('natural') == 'water' or p.get('landuse') == 'reservoir' else None
+            if k: d[k] += [[fwd(r) for r in poly if len(r) > 2] for poly in _polys(g)]
+        elif g['type'] == 'LineString':
+            if p.get('highway', '').split('_')[0] in ('motorway', 'trunk', 'primary', 'secondary', 'tertiary'):
+                d['roads'].append(fwd(g['coordinates']))
+            elif p.get('waterway') == 'river':
+                d['rivers'].append(fwd(g['coordinates']))
+        elif p.get('place') in ('city', 'town', 'village', 'suburb') and p.get('name'):
+            e, n = G.fwd.transform(*g['coordinates']); d['places'].append((e, n, latin(p['name'])))
+    return d
+
+
+def _draw_overview(fig, rect, ov, frames, labels, cur, PAL):
+    """Series overview: the whole area, every sheet outlined and numbered, the current one highlighted."""
+    E0, E1, N0, N1 = ov['ext']
+    ax = fig.add_axes(rect); ax.set_xlim(E0, E1); ax.set_ylim(N0, N1)
+    ax.set_aspect('equal', adjustable='box', anchor='C'); ax.set_xticks([]); ax.set_yticks([])
+    _fill(ax, ov['scrub'], fc=PAL['scrub'], ec=PAL['scrub_ec'], hatch='....', lw=0, zorder=1)
+    _fill(ax, ov['wood'], fc=PAL['wood'], lw=0, zorder=1)
+    H, R = ov['H'], ov['RES']
+    ax.imshow(_shade(H, R, PAL['shade']), origin='lower', zorder=2, interpolation='bilinear',
+              extent=(E0 - R / 2, E0 + (H.shape[1] - 0.5) * R, N0 - R / 2, N0 + (H.shape[0] - 0.5) * R))
+    _fill(ax, ov['water'], fc=PAL['water_fill'], ec=PAL['water'], lw=0.3, hatch=PAL['water_hatch'], zorder=3)
+    if ov['rivers']: ax.add_collection(LineCollection(ov['rivers'], colors=PAL['water'], linewidths=0.8, zorder=3))
+    if ov['roads']: ax.add_collection(LineCollection(ov['roads'], colors='#444', linewidths=0.6, zorder=4))
+    for e, n, nm in ov['places']:
+        if E0 < e < E1 and N0 < n < N1:
+            ax.text(e, n, nm, fontsize=4.5, ha='center', va='center', path_effects=HALO_S, zorder=5, clip_on=True)
+    for k, (e0, e1, n0, n1) in zip(labels, frames):
+        me = k == cur
+        if me: ax.add_patch(Rectangle((e0, n0), e1 - e0, n1 - n0, fc=PAL['hl'], alpha=0.18, lw=0, zorder=6))
+        ax.add_patch(Rectangle((e0, n0), e1 - e0, n1 - n0, fill=False, ec=PAL['hl'] if me else 'black',
+                               lw=2.0 if me else 0.8, zorder=7))
+        ax.text((e0 + e1) / 2, (n0 + n1) / 2, str(k), fontsize=16 if me else 12, fontweight='bold', ha='center',
+                va='center', color=PAL['hl'] if me else 'black', path_effects=HALO, zorder=8)
+
+
 def render(lat, lon, osm, dem, out_pdf, scale=25000, paper='A4', orientation='landscape', title=None,
-           canopy=5.0, when=None, preview_dpi=130):
-    L = layout(lat, lon, scale, paper, orientation)
+           canopy=5.0, when=None, preview_dpi=130, fields=False, fences=False, mono=False, checkpoints=(),
+           sheets=((0, 0),), tracks=(), magnorth=False):
+    """Render a series of sheets into one PDF: per sheet front, back, then trail-profile pages (padded to an even
+    count for duplex), and a last route-card page if there are 2+ checkpoints. PNG previews: every front (name.png, or name_<sheet no>.png for a series), the first
+    back (name_back.png) and the route card (name_route.png).
+    tracks: [{'name': str, 'segs': [[[lat, lon], ...], ...]}, ...]"""
+    sheets = sorted({(int(c), int(r)) for c, r in sheets}, key=lambda s: (-s[1], s[0]))   # north->south, west->east
+    labels = sheet_numbers(sheets)
+    Ls = [layout(lat, lon, scale, paper, orientation, c, r) for c, r in sheets]
+    frames = [(L['E0'], L['E1'], L['N0'], L['N1']) for L in Ls]
+    G = Ls[0]['grid']
+    ov = _overview_data(G, frames, osm, dem) if len(sheets) > 1 else None     # same for every back page
+    has_card = len(checkpoints) >= 2
+    PAL = MONO if mono else COLOR
+    trails = _trail_data(G, frames, osm, dem, tracks)
+    per_sheet = []          # trails drawn on each sheet's profile page(s): your tracks, marked routes, named paths
+    for i in range(len(Ls)):
+        on = sorted((t for t in trails if t['inside'][i].sum() * STEP_M >= (1 if t['kind'] == 'your track' else 500)),
+                    key=lambda t: (KINDS.index(t['kind']), -t['inside'][i].sum()))
+        per_sheet.append(on[:2 * TRAILS_PER_PAGE[Ls[i]['PW'] > Ls[i]['PH']]])
+    # pages per sheet: front, back, profile pages, padded to an even count so double-sided printing stays aligned
+    tp = [math.ceil(len(on) / TRAILS_PER_PAGE[L['PW'] > L['PH']]) for on, L in zip(per_sheet, Ls)]
+    tp = [n + n % 2 for n in tp]
+    starts = list(np.cumsum([1] + [2 + n for n in tp])[:-1])
+    total = sum(2 + n for n in tp) + has_card
+    base = out_pdf[:-4]
+    pngs, first, route_png, trails_png = [], None, None, None
+    with PdfPages(out_pdf) as pdf:
+        for i, (L, lab) in enumerate(zip(Ls, labels), 1):
+            front, back, info = _sheet(L, lat, lon, osm, dem, title, canopy, when or dt.date.today(), fields, fences,
+                                       mono, checkpoints, paper, lab, sheets, frames, ov, page_no=int(starts[i - 1]),
+                                       trail_pages=tp[i - 1], total_pages=total, labels=labels, tracks=tracks,
+                                       magnorth=magnorth, has_card=has_card)
+            pdf.savefig(front); pdf.savefig(back)
+            pngs.append(f'{base}.png' if len(sheets) == 1 else f'{base}_{lab}.png')
+            front.savefig(pngs[-1], dpi=preview_dpi)
+            if i == 1:
+                back.savefig(base + '_back.png', dpi=preview_dpi)
+            plt.close(front); plt.close(back)
+            first = first or dict(info, corners=L['corners'], frame=list(frames[0]))
+            k = TRAILS_PER_PAGE[L['PW'] > L['PH']]
+            for j in range(tp[i - 1]):
+                chunk = per_sheet[i - 1][j * k:(j + 1) * k]
+                fig = _trail_page(L, title, lab, i - 1, labels, chunk, PAL, j + 1)
+                pdf.savefig(fig)
+                if chunk and not trails_png:
+                    trails_png = base + '_trails.png'; fig.savefig(trails_png, dpi=preview_dpi)
+                plt.close(fig)
+        if has_card:
+            card = _route_card(Ls[0], title, dem, checkpoints, first['gma'], PAL)
+            pdf.savefig(card); route_png = base + '_route.png'
+            card.savefig(route_png, dpi=preview_dpi); plt.close(card)
+    cps = []          # answer key for the whole series, numbered as the user placed them
+    for k, (la, lo) in enumerate(checkpoints[:30], 1):
+        e, n = G.fwd.transform(lo, la)
+        on = [lab for lab, (e0, e1, n0, n1) in zip(labels, frames) if e0 <= e <= e1 and n0 <= n <= n1]
+        if on:
+            m = mgrs(la, lo, 5)
+            cps.append(dict(n=k, ref=f'{m[3:5]} {m[5:9]} {m[10:14]}', sheets=on))
+    return dict(first, pdf=out_pdf, png=pngs[0], pngs=pngs, back_png=base + '_back.png', route_png=route_png,
+                trails_png=trails_png, pages=total, sheets=len(sheets), checkpoints=cps)
+
+
+def sheet_numbers(sheets):
+    """Sheet numbers like reading a matrix: 1..n along the top row, n+1.. on the next; empty grid spots keep
+    their number (so a sheet's number only depends on where it sits in the grid's bounding box)."""
+    c0, r1 = min(c for c, _ in sheets), max(r for _, r in sheets)
+    ncols = max(c for c, _ in sheets) - c0 + 1
+    return [(r1 - r) * ncols + (c - c0) + 1 for c, r in sheets]
+
+
+STEP_M = 20                                     # trail profile sample spacing (m)
+KINDS = ('your track', 'marked route', 'path')  # order on the trail pages
+TRAILS_PER_PAGE = {False: 5, True: 3}           # portrait, landscape
+
+
+def _chain(parts):
+    """Order line pieces into one walk: start at the westmost end, then always the nearest next piece."""
+    if not parts:
+        return []
+    parts = list(parts)
+    cur = parts.pop(min(range(len(parts)), key=lambda k: min(parts[k][0, 0], parts[k][-1, 0])))
+    out = [cur if cur[0, 0] <= cur[-1, 0] else cur[::-1]]
+    while parts:
+        end = out[-1][-1]
+        k, rev = min(((k, r) for k in range(len(parts)) for r in (False, True)),
+                     key=lambda kr: np.hypot(*((parts[kr[0]][-1] if kr[1] else parts[kr[0]][0]) - end)))
+        nxt = parts.pop(k); out.append(nxt[::-1] if rev else nxt)
+    return out
+
+
+def _trail_data(G, frames, osm, dem, tracks):
+    """Every trail in the series area, resampled every STEP_M m with its height and the sheets each sample lies on:
+    your GPS tracks (whole), OSM marked hiking routes and named paths (clipped to the area, 500 m margin)."""
+    E0, E1 = min(f[0] for f in frames) - 500, max(f[1] for f in frames) + 500
+    N0, N1 = min(f[2] for f in frames) - 500, max(f[3] for f in frames) + 500
+
+    def fwd(c):
+        a = np.asarray(c, float); x, y = G.fwd.transform(a[:, 0], a[:, 1]); return np.column_stack([x, y])
+    groups = {}             # (kind, key) -> (name, [xy arrays], clip to area?)
+    for k, t in enumerate(tracks):
+        groups[('your track', k)] = (t.get('name') or f'Track {k + 1}',
+                                     [fwd([(lo, la) for la, lo in sg]) for sg in t['segs'] if len(sg) > 1], False)
+    lo_c, la_c = G.inv.transform([E0, E1, E0, E1], [N0, N0, N1, N1])
+    for f in osm.query(min(lo_c), min(la_c), max(lo_c), max(la_c)):
+        p, g = f['properties'], f['geometry']
+        if g['type'] != 'LineString':
+            continue
+        keys = [('marked route', latin(r.get('name') or r.get('ref'))) for r in p.get('_routes') or []
+                if r.get('route') in ('hiking', 'foot') and (r.get('name') or r.get('ref'))]
+        if p.get('highway') in ('path', 'track', 'bridleway') and p.get('name'):
+            keys.append(('path', latin(p['name'])))
+        if keys:
+            xy = fwd(g['coordinates'])
+            for key in keys:
+                groups.setdefault(key, (key[1], [], True))[1].append(xy)
+    area = box(E0, N0, E1, N1)
+    out = []
+    for (kind, _), (name, lines, clip) in groups.items():
+        pieces = [np.asarray(l) for l in lines if len(l) > 1]
+        if clip and pieces:     # OSM ways -> joined runs inside the area, in walking order
+            geom = linemerge(MultiLineString([LineString(l) for l in pieces])).intersection(area)
+            pieces = _chain([np.asarray(gm.coords) for gm in getattr(geom, 'geoms', [geom])
+                             if gm.geom_type == 'LineString' and gm.length > 0])
+        if not pieces:
+            continue
+        E, N, D, dist = [], [], [], 0.0
+        for pc in pieces:       # NaN between pieces: no line drawn across a gap
+            cum = np.r_[0, np.cumsum(np.hypot(*np.diff(pc, axis=0).T))]
+            s_ = np.arange(0, cum[-1] + 1e-9, STEP_M) if cum[-1] > 0 else np.array([0.0])
+            E += list(np.interp(s_, cum, pc[:, 0])) + [np.nan]; N += list(np.interp(s_, cum, pc[:, 1])) + [np.nan]
+            D += list(dist + s_) + [np.nan]; dist += cum[-1]
+        E, N, D = np.array(E), np.array(N), np.array(D)
+        ok = ~np.isnan(E)
+        H = np.full(E.shape, np.nan)
+        lo, la = G.inv.transform(E[ok], N[ok]); H[ok] = dem.sample(np.asarray(lo), np.asarray(la))
+        inside = np.array([ok & (E >= e0) & (E <= e1) & (N >= n0) & (N <= n1) for e0, e1, n0, n1 in frames])
+        if inside.any():
+            out.append(dict(name=name, kind=kind, D=D / 1000, H=H, inside=inside, km=dist / 1000))
+    return out
+
+
+def _trail_page(L, title, label, idx, labels, trails, PAL, k):
+    """Height profile of each trail on sheet `label`: the part on this sheet solid, the rest grey and dashed,
+    each grey stretch marked with the sheet it is on. No trails: a blank page that keeps duplex printing aligned."""
+    PW, PH = L['PW'], L['PH']
+    MM = 1 / 25.4
+    fig = plt.figure(figsize=(PW * MM, PH * MM))
+    A = fig.add_axes([0, 0, 1, 1]); A.set_axis_off(); A.set_xlim(0, PW); A.set_ylim(0, PH)
+    if not trails:
+        A.text(PW / 2, PH / 2, 'Intentionally blank (keeps double-sided printing aligned).', fontsize=7, ha='center', color='#888')
+        return fig
+    X0, y = 14, PH - 12
+    A.text(X0, y, f'TRAILS ON SHEET {label}' + (f'  ({k})' if k > 1 else '') + f'  ·  {(title or "Map").strip().upper()}',
+           fontsize=13, fontweight='bold', va='top')
+    A.text(X0, y - 8, 'Solid: the part on this sheet.  Grey, dashed: the rest of the trail, marked with the sheet it is on\n'
+                      '("off map" = on no sheet of this set).  Heights from the 30 m elevation model (± ~10 m).',
+           fontsize=6, va='top', color='#333', linespacing=1.4)
+    y -= 22
+    colour = {'your track': PAL['track'], 'marked route': PAL['route'], 'path': '#333'}
+    ph, gap = (34, 16) if PH > PW else (30, 16)
+    for t in trails:
+        D, H, ins = t['D'], t['H'], t['inside'][idx]
+        valid = ~np.isnan(H)
+        grow = lambda m: m | np.r_[m[1:], False] | np.r_[False, m[:-1]]      # one sample wider: solid and grey meet
+        Hon, Hoff = np.where(grow(ins), H, np.nan), np.where(grow(~ins & valid), H, np.nan)
+        dh = np.diff(H); dh = dh[~np.isnan(dh)]
+        lo_h, hi_h = np.nanmin(H) - 15, np.nanmax(H) + 30
+        A.text(X0, y, (f"{t['name'][:40]}  ({t['kind']})  ·  {t['km']:.1f} km  ↑ {dh[dh > 0].sum():.0f} m  "
+                       f"↓ {abs(dh[dh < 0].sum()):.0f} m  ·  on this sheet {ins.sum() * STEP_M / 1000:.1f} km"),
+               fontsize=6.8, fontweight='bold', va='bottom')
+        ax = fig.add_axes([(X0 + 8) / PW, (y - ph - 1.5) / PH, (PW - 2 * X0 - 8) / PW, ph / PH])
+        ax.fill_between(D, Hoff, lo_h, color='#999999', alpha=0.15, lw=0)
+        ax.plot(D, Hoff, color='#888888', lw=0.8, ls=(0, (3, 1.5)))
+        ax.fill_between(D, Hon, lo_h, color=colour[t['kind']], alpha=0.25, lw=0)
+        ax.plot(D, Hon, color=colour[t['kind']], lw=1.3)
+        code = np.full(len(H), -1); code[~ins & valid] = 0          # per sample: other sheet it is on, 0 = off map
+        for j in reversed(range(len(labels))):                       # reversed: the first sheet wins in overlaps
+            if j != idx: code[~ins & t['inside'][j]] = labels[j]
+        for run in np.split(np.arange(len(code)), np.flatnonzero(np.diff(code)) + 1):
+            if code[run[0]] < 0 or len(run) < max(5, 0.03 * valid.sum()):
+                continue
+            m = run[len(run) // 2]
+            ax.text(D[m], hi_h - 3, f'sheet {code[m]}' if code[m] else 'off map', fontsize=5.5, ha='center', va='top',
+                    color='#444', bbox=dict(fc='white', ec='none', pad=0.6))
+        ax.set_xlim(0, max(np.nanmax(D), 0.01)); ax.set_ylim(lo_h, hi_h)
+        ax.tick_params(labelsize=5.5, length=2, width=0.4)
+        ax.set_xlabel('km', fontsize=5.5, labelpad=1); ax.set_ylabel('m', fontsize=5.5, labelpad=2, rotation=0, va='center')
+        ax.grid(lw=0.3, color='#cccccc')
+        for sp in ax.spines.values(): sp.set_linewidth(0.4)
+        y -= ph + gap
+    return fig
+
+
+def _route_card(L, title, dem, checkpoints, gma, PAL):
+    """Last PDF page: route card for the checkpoint legs."""
+    G, PW, PH = L['grid'], L['PW'], L['PH']
+    MM = 1 / 25.4
+    fig = plt.figure(figsize=(PW * MM, PH * MM))
+    A = fig.add_axes([0, 0, 1, 1]); A.set_axis_off(); A.set_xlim(0, PW); A.set_ylim(0, PH)
+    X0, y = 14, PH - 12
+    A.text(X0, y, f'ROUTE CARD  ·  {(title or "Map").strip().upper()}', fontsize=13, fontweight='bold', va='top')
+    y -= 10
+
+    def height(e, n):
+        lo, la = G.inv.transform(np.atleast_1d(e), np.atleast_1d(n))
+        return dem.sample(np.asarray(lo, float), np.asarray(la, float))
+
+    def ref(la, lo):
+        m = mgrs(la, lo, 5); return f'{m[3:5]} {m[5:9]} {m[10:14]}'
+    gma_m = gma * 6400 / 360
+    cps = list(checkpoints[:30])
+    if len(cps) >= 2:
+        xy = [G.fwd.transform(lo, la) for la, lo in cps]
+        A.text(X0, y, (f"Bearings in NATO mils (6400 = 360°).  MAG = GRID {'−' if gma_m >= 0 else '+'} {abs(gma_m):.0f} mils.  "
+                       f"Heights and climb from the 30 m elevation model (± ~10 m).  Distances on the grid, straight line."),
+               fontsize=6, va='top', color='#333')
+        y -= 7
+        cols = [0, 14, 28, 62, 82, 104, 126, 150]
+        head = ['Leg', 'To', 'Grid ref (8-fig)', 'Height', 'Distance', 'Grid brg', 'Mag brg', 'Climb ↑ / ↓']
+        for x, s in zip(cols, head):
+            A.text(X0 + x, y, s, fontsize=6.5, fontweight='bold', va='top')
+        y -= 4.5
+        A.plot([X0, PW - X0], [y + 0.8, y + 0.8], color='black', lw=0.4)
+        h0 = height(*xy[0])[0]
+        cells = ['start', 'CP1', ref(*cps[0]), f'{h0:.0f} m', '', '', '', '']
+        for x, s in zip(cols, cells): A.text(X0 + x, y, s, fontsize=6.5, va='top')
+        total = up_t = dn_t = 0.0
+        for i in range(1, len(cps)):
+            y -= 4.2
+            (e0, n0), (e1, n1) = xy[i - 1], xy[i]
+            d = math.hypot(e1 - e0, n1 - n0)
+            brg = (math.degrees(math.atan2(e1 - e0, n1 - n0)) % 360) * 6400 / 360
+            k = max(2, int(d // 10) + 1)
+            hs = height(np.linspace(e0, e1, k), np.linspace(n0, n1, k)); dh = np.diff(hs)
+            up, dn = dh[dh > 0].sum(), -dh[dh < 0].sum()
+            total += d; up_t += up; dn_t += dn
+            cells = [f'{i}', f'CP{i + 1}', ref(*cps[i]), f'{hs[-1]:.0f} m', f'{d:,.0f} m'.replace(',', ' '),
+                     f'{brg:04.0f}', f'{(brg - gma_m) % 6400:04.0f}', f'{up:.0f} / {dn:.0f} m']
+            for x, s in zip(cols, cells): A.text(X0 + x, y, s, fontsize=6.5, va='top')
+        y -= 4.5
+        A.plot([X0, PW - X0], [y + 0.8, y + 0.8], color='black', lw=0.4)
+        A.text(X0, y, f'Total {total / 1000:.2f} km straight-line  ·  climb {up_t:.0f} m  ·  descent {dn_t:.0f} m',
+               fontsize=6.5, fontweight='bold', va='top')
+        y -= 12
+
+    return fig
+
+
+def _sheet(L, lat, lon, osm, dem, title, canopy, when, fields, fences, mono, checkpoints, paper, sheet_no, series,
+           frames, ov, page_no=1, trail_pages=0, total_pages=2, labels=(1,), tracks=(), magnorth=False, has_card=False):
+    n_sheets = len(series)
+    PAL = MONO if mono else COLOR
+    C_WOOD, C_SCRUB, C_BUILT, C_CONT, C_WATER = PAL['wood'], PAL['scrub'], PAL['built'], PAL['cont'], PAL['water']
     G = L['grid']; E0, E1, N0, N1 = L['E0'], L['E1'], L['N0'], L['N1']
-    PW, PH, MW, MH = L['PW'], L['PH'], L['MW'], L['MH']
+    PW, PH, MW, MH, scale = L['PW'], L['PH'], L['MW'], L['MH'], L['scale']
     K = scale / 25000                       # symbol offsets below were designed in metres at 1:25 000
     RES = max(4.0, scale / 2500)
     CI = 10 if scale <= 30000 else 20
     MX0, MY0 = (PW - MW) / 2, BAND
-    when = when or dt.date.today()
 
     def fwd(c):
         a = np.asarray(c, float)
@@ -68,7 +437,7 @@ def render(lat, lon, osm, dem, out_pdf, scale=25000, paper='A4', orientation='la
     lo_c, la_c = G.inv.transform([E0 - pad, E1 + pad, E0 - pad, E1 + pad], [N0 - pad, N0 - pad, N1 + pad, N1 + pad])
     feats = osm.query(min(lo_c), min(la_c), max(lo_c), max(la_c))
     FR = box(E0 - pad, N0 - pad, E1 + pad, N1 + pad)
-    layers = {k: [] for k in ('forest', 'scrub', 'orchard', 'builtup', 'cemetery', 'water', 'building', 'rock')}
+    layers = {k: [] for k in ('forest', 'scrub', 'orchard', 'builtup', 'cemetery', 'water', 'building', 'rock', 'open')}
     lines, points, trail_names, hike = {}, [], [], []
 
     def addl(k, xy):
@@ -87,12 +456,14 @@ def render(lat, lon, osm, dem, out_pdf, scale=25000, paper='A4', orientation='la
             elif lu == 'cemetery' or p.get('amenity') == 'grave_yard': k = 'cemetery'
             elif nat == 'water' or lu in ('reservoir', 'basin') or p.get('water') or p.get('waterway') == 'riverbank': k = 'water'
             elif lu == 'quarry' or nat in ('bare_rock', 'scree'): k = 'rock'
+            elif fields and (lu in ('farmland', 'meadow', 'grass') or nat == 'grassland'): k = 'open'
+            if fences and p.get('barrier') in ('fence', 'wall'):     # closed fences come in as polygons
+                for poly in _polys(g): addl(p['barrier'], fwd(poly[0]))
             if k:
                 for poly in _polys(g):
                     rings = [fwd(r) for r in poly if len(r) > 2]
                     if rings and FR.intersects(box(*rings[0].min(0), *rings[0].max(0))):
                         layers[k].append(rings)
-            cen = None
             def centre():
                 c = shape(g).representative_point(); return G.fwd.transform(c.x, c.y)
             if p.get('industrial') == 'communication' or p.get('man_made') in ('mast', 'communications_tower'):
@@ -131,6 +502,7 @@ def render(lat, lon, osm, dem, out_pdf, scale=25000, paper='A4', orientation='la
             elif p.get('power') == 'line': addl('power', xy)
             elif p.get('aerialway') in ('cable_car', 'gondola', 'chair_lift', 'drag_lift'): addl('aerial', xy)
             elif p.get('natural') == 'cliff': addl('cliff', xy)
+            elif fences and p.get('barrier') in ('fence', 'wall'): addl(p['barrier'], xy)
             elif p.get('man_made') == 'cross':
                 c = xy.mean(0); points.append(('cross', c[0], c[1], latin(p.get('name:en') or p.get('name', ''))))
             continue
@@ -173,9 +545,8 @@ def render(lat, lon, osm, dem, out_pdf, scale=25000, paper='A4', orientation='la
         shapes = [Polygon(r[0], r[1:]) for r in layers['forest']]
         m = rasterize(((s, 1) for s in shapes if s.is_valid), out_shape=H.shape, transform=tr, fill=0, dtype='uint8')
         H = H - canopy * gaussian_filter(m.astype(np.float32), 25 / RES)
-    inF = (GE >= E0) & (GE <= E1) & (GN >= N0) & (GN <= N1)
 
-    # ------------------------------------------------------------------ figure
+    # ------------------------------------------------------------------ front: map
     MM = 1 / 25.4
     fig = plt.figure(figsize=(PW * MM, PH * MM))
     P = fig.add_axes([0, 0, 1, 1]); P.set_axis_off(); P.set_xlim(0, PW); P.set_ylim(0, PH)
@@ -183,28 +554,19 @@ def render(lat, lon, osm, dem, out_pdf, scale=25000, paper='A4', orientation='la
     ax.set_xlim(E0, E1); ax.set_ylim(N0, N1); ax.set_aspect('equal'); ax.set_axis_off()
 
     def fill(rl, fc, ec='none', lw=0, hatch=None, z=1):
-        if not rl: return
-        verts, codes = [], []
-        for rings in rl:
-            for r in rings:
-                verts.append(r); codes.append(np.r_[Path.MOVETO, np.full(len(r) - 2, Path.LINETO), Path.CLOSEPOLY])
-        ax.add_patch(PathPatch(Path(np.concatenate(verts), np.concatenate(codes)), fc=fc, ec=ec, lw=lw, hatch=hatch, zorder=z))
+        _fill(ax, rl, fc=fc, ec=ec, lw=lw, hatch=hatch, zorder=z)
 
-    fill(layers['builtup'], C_BUILT, z=1)
+    fill(layers['open'], PAL['open'], ec=PAL['open_ec'], lw=0.25, z=0.9)
+    fill(layers['builtup'], C_BUILT, ec=PAL['built_ec'], hatch=PAL['built_hatch'], z=1)
     fill(layers['rock'], '#eeeeee', ec='#777', hatch='..', z=1)
-    fill(layers['scrub'], C_SCRUB, ec='#8fbf6a', hatch='....', z=2)
-    fill(layers['orchard'], C_SCRUB, ec='#6aa84f', hatch='oo', z=2)
+    fill(layers['scrub'], C_SCRUB, ec=PAL['scrub_ec'], hatch='....', z=2)
+    fill(layers['orchard'], C_SCRUB, ec=PAL['orch_ec'], hatch='oo', z=2)
     fill(layers['forest'], C_WOOD, z=3)
     fill(layers['cemetery'], 'none', ec='#555', hatch='++', z=3)
 
-    dzdx = np.gradient(H, RES, axis=1); dzdy = np.gradient(H, RES, axis=0)
-    slope = np.arctan(np.hypot(dzdx, dzdy)); aspect = np.arctan2(-dzdx, dzdy)
-    az, alt = math.radians(315), math.radians(45)
-    shade = np.sin(alt) * np.cos(slope) + np.cos(alt) * np.sin(slope) * np.cos(az - math.pi / 2 - aspect)
-    rgba = np.zeros(H.shape + (4,)); rgba[..., :3] = 0.18; rgba[..., 3] = np.clip((0.80 - shade) * 0.42, 0, 0.30)
-    ax.imshow(rgba, origin='lower', extent=(ge[0] - RES / 2, ge[-1] + RES / 2, gn[0] - RES / 2, gn[-1] + RES / 2),
+    ax.imshow(_shade(H, RES, PAL['shade']), origin='lower', extent=(ge[0] - RES / 2, ge[-1] + RES / 2, gn[0] - RES / 2, gn[-1] + RES / 2),
               zorder=4, interpolation='bilinear')
-    fill(layers['water'], '#a6d4f2', ec=C_WATER, lw=0.35, z=5)
+    fill(layers['water'], PAL['water_fill'], ec=C_WATER, lw=0.35, hatch=PAL['water_hatch'], z=5)
 
     lev = np.arange(math.floor(H.min() / CI) * CI, H.max() + CI, CI)
     idx = lev[lev % (5 * CI) == 0]
@@ -219,8 +581,12 @@ def render(lat, lon, osm, dem, out_pdf, scale=25000, paper='A4', orientation='la
     lc(lines.get('stream'), colors=C_WATER, linewidths=0.75, zorder=7)
     lc(lines.get('river'), colors=C_WATER, linewidths=1.4, zorder=7)
     fill(layers['building'], '#3c3c3c', z=8)
-    lc(lines.get('marked'), colors='#e0201b', linewidths=2.6, alpha=0.55, zorder=8.5)
-    roads = [('r4', 1.7, 1.0, 'white'), ('r3', 2.2, 1.45, '#ffe680'), ('r2', 2.6, 1.85, '#f6a54a'), ('r1', 3.0, 2.2, '#e8473a')]
+    lc(lines.get('marked'), colors=PAL['route'], linewidths=2.6, alpha=0.55, zorder=8.5)
+    for t in tracks:        # your GPS tracks: a see-through band, so the trail under it stays readable
+        segs = [fwd([(lo, la) for la, lo in sg]) for sg in t['segs'] if len(sg) > 1]
+        if mono: lc(segs, colors=PAL['track'], linewidths=1.8, alpha=0.75, linestyles=[(0, (3, 1.5))], zorder=8.6)
+        else: lc(segs, colors=PAL['track'], linewidths=2.2, alpha=0.6, zorder=8.6)
+    roads = [('r4', 1.7, 1.0, 'white'), ('r3', 2.2, 1.45, PAL['r3']), ('r2', 2.6, 1.85, PAL['r2']), ('r1', 3.0, 2.2, PAL['r1'])]
     for k, wc, wf, c in roads: lc(lines.get(k), colors='black', linewidths=wc, zorder=9)
     for k, wc, wf, c in roads: lc(lines.get(k), colors=c, linewidths=wf, zorder=9.5)
     lc(lines.get('rail'), colors='black', linewidths=1.6, zorder=9)
@@ -243,6 +609,12 @@ def render(lat, lon, osm, dem, out_pdf, scale=25000, paper='A4', orientation='la
         ax.plot(seg[:, 0], seg[:, 1], color='black', lw=0.9, zorder=11); ticks_along(seg, 4.5 * scale / 1000, 0.9 * scale / 1000, True, color='black', lw=0.9, zorder=11)
     for seg in lines.get('cliff', []):
         ax.plot(seg[:, 0], seg[:, 1], color='black', lw=0.8, zorder=11); ticks_along(seg, 0.55 * scale / 1000, 0.6 * scale / 1000, color='black', lw=0.5, zorder=11)
+    show_fence = fences and scale <= 30000      # most fences are town yards: clutter at smaller scales
+    if show_fence:
+        lc(lines.get('wall'), colors='#333', linewidths=1.0, zorder=10.5)
+        for seg in lines.get('fence', []):
+            ax.plot(seg[:, 0], seg[:, 1], color='black', lw=0.4, zorder=10.5)
+            ticks_along(seg, 1.6 * scale / 1000, 0.3 * scale / 1000, True, color='black', lw=0.4, zorder=10.5)
 
     # ------------------------------------------------------------------ UTM grid
     GX = list(range(int(math.ceil(E0 / 1000)) * 1000, int(E1) + 1, 1000))
@@ -329,12 +701,12 @@ def render(lat, lon, osm, dem, out_pdf, scale=25000, paper='A4', orientation='la
             if not inframe(e, n): continue
             if k == 'view': ax.plot(e, n, marker=(5, 1, 0), ms=4.0, mfc='white', mec='black', mew=0.5, zorder=14)
             elif k == 'info':
-                ax.plot(e, n, 's', ms=2.6, mfc='#f5d000', mec='black', mew=0.5, zorder=14)
+                ax.plot(e, n, 's', ms=2.6, mfc=PAL['info'], mec='black', mew=0.5, zorder=14)
                 ax.text(e, n, 'i', fontsize=3.6, ha='center', va='center', fontweight='bold', zorder=14.5)
-            elif k == 'picnic': ax.plot(e, n, marker='$\\pi$', ms=3.6, color='#2d6a1f', zorder=14)
+            elif k == 'picnic': ax.plot(e, n, marker='$\\pi$', ms=3.6, color=PAL['picnic'], zorder=14)
             elif k == 'parking':
                 ax.text(e, n, 'P', fontsize=5.4, fontweight='bold', color='white', ha='center', va='center', zorder=14,
-                        bbox=dict(boxstyle='square,pad=0.15', fc='#1f5fbf', ec='none'))
+                        bbox=dict(boxstyle='square,pad=0.15', fc=PAL['park'], ec='none'))
             elif k == 'gate': ax.plot(e, n, marker='|', ms=3.5, mew=1.2, color='black', zorder=14)
     for p in points:
         if p[0] == 'place':
@@ -356,35 +728,17 @@ def render(lat, lon, osm, dem, out_pdf, scale=25000, paper='A4', orientation='la
             ang = math.degrees(math.atan2(p2.y - mid.y, p2.x - mid.x))
             ang = ang - 180 if ang > 90 else ang + 180 if ang < -90 else ang
             done.add(nm)
-            ax.text(mid.x, mid.y, nm, fontsize=4.9, style='italic', color='#7a1a10', rotation=ang, rotation_mode='anchor',
+            ax.text(mid.x, mid.y, nm, fontsize=4.9, style='italic', color=PAL['trail'], rotation=ang, rotation_mode='anchor',
                     ha='center', va='bottom', path_effects=HALO_S, zorder=15.5)
+    for k, (la, lo) in enumerate(checkpoints[:30], 1):     # numbered as placed, so the answer key matches
+        e, n = G.fwd.transform(lo, la)
+        if not inframe(e, n): continue
+        ax.plot(e, n, 'o', ms=17, mfc='none', mec=PAL['cp'], mew=1.0, zorder=18)      # ~6 mm ring at any scale
+        ax.plot(e, n, 'o', ms=1.2, color=PAL['cp'], zorder=18)
+        ax.text(e + 3.4 * scale / 1000, n + 2.2 * scale / 1000, str(k), fontsize=8, fontweight='bold', color=PAL['cp'],
+                path_effects=HALO, zorder=18)
     ax.add_patch(Rectangle((E0, N0), E1 - E0, N1 - N0, fill=False, lw=1.0, ec='black', zorder=20, clip_on=False))
 
-    # ------------------------------------------------------------------ frame labels
-    def emm(e): return MX0 + (e - E0) / scale * 1000
-    def nmm(n): return MY0 + (n - N0) / scale * 1000
-    for i, e in enumerate(GX):
-        s = f'{e:06d}'; lbl = '$^{' + s[0] + '}$' + s[1:3]
-        P.text(emm(e), MY0 - 1.6, lbl + ('$^{000\\mathrm{m}E}$' if i == 0 else ''), fontsize=9, ha='center', va='top', fontweight='bold')
-        P.text(emm(e), MY0 + MH + 1.6, lbl, fontsize=9, ha='center', va='bottom', fontweight='bold')
-    for n in GY:
-        s = f'{n:07d}'; lbl = '$^{' + s[:2] + '}$' + s[2:4]
-        P.text(MX0 - 1.6, nmm(n), lbl, fontsize=9, ha='right', va='center', fontweight='bold')
-        P.text(MX0 + MW + 1.6, nmm(n), lbl, fontsize=9, ha='left', va='center', fontweight='bold')
-    if scale <= 30000:     # 100 m ticks around the frame
-        for e in range(int(math.ceil(E0 / 100)) * 100, int(E1) + 1, 100):
-            if e % 1000 == 0: continue
-            t = 1.3 if e % 500 else 2.0
-            for y0, d in ((MY0, -t), (MY0 + MH, t)): P.plot([emm(e)] * 2, [y0, y0 + d], color='black', lw=0.4)
-            if e % 500 == 0 and scale <= 15000:
-                for y0, va in ((MY0 - 2.2, 'top'), (MY0 + MH + 2.2, 'bottom')): P.text(emm(e), y0, '5', fontsize=4.6, ha='center', va=va, color='#444')
-        for n in range(int(math.ceil(N0 / 100)) * 100, int(N1) + 1, 100):
-            if n % 1000 == 0: continue
-            t = 1.3 if n % 500 else 2.0
-            for x0, d in ((MX0, -t), (MX0 + MW, t)): P.plot([x0, x0 + d], [nmm(n)] * 2, color='black', lw=0.4)
-            if n % 500 == 0 and scale <= 15000:
-                P.text(MX0 - 2.6, nmm(n), '5', fontsize=4.6, ha='right', va='center', color='#444')
-                P.text(MX0 + MW + 2.6, nmm(n), '5', fontsize=4.6, ha='left', va='center', color='#444')
     tick_min = 0.5 if scale <= 15000 else 1.0 if scale <= 30000 else 2.0
 
     def dms(v, h):
@@ -394,157 +748,231 @@ def render(lat, lon, osm, dem, out_pdf, scale=25000, paper='A4', orientation='la
     for m in np.arange(math.ceil(min(lo_a) * 60 / tick_min), math.floor(max(lo_a) * 60 / tick_min) + 1) * tick_min:
         es = np.linspace(E0, E1, 4000); lo_e, _ = G.inv.transform(es, np.full_like(es, N0)); i = np.argmin(abs(lo_e - m / 60))
         if abs(lo_e[i] - m / 60) > 2e-5: continue
-        ax.plot([es[i]] * 2, [N0, N0 + 25 * K * 2.5], color='#1f5fbf', lw=0.6, zorder=17)
-        ax.plot([es[i]] * 2, [N1, N1 - 25 * K * 2.5], color='#1f5fbf', lw=0.6, zorder=17)
-        ax.text(es[i], N0 + 30 * K * 2.5, dms(m / 60, 'E' if m >= 0 else 'W'), fontsize=4.3, ha='center', va='bottom', color='#1f5fbf', path_effects=HALO_S, zorder=17)
+        ax.plot([es[i]] * 2, [N0, N0 + 25 * K * 2.5], color=PAL['latlon'], lw=0.6, zorder=17)
+        ax.plot([es[i]] * 2, [N1, N1 - 25 * K * 2.5], color=PAL['latlon'], lw=0.6, zorder=17)
+        ax.text(es[i], N0 + 30 * K * 2.5, dms(m / 60, 'E' if m >= 0 else 'W'), fontsize=4.3, ha='center', va='bottom', color=PAL['latlon'], path_effects=HALO_S, zorder=17)
     for m in np.arange(math.ceil(min(la_a) * 60 / tick_min), math.floor(max(la_a) * 60 / tick_min) + 1) * tick_min:
         ns = np.linspace(N0, N1, 4000); _, la_e = G.inv.transform(np.full_like(ns, E0), ns); i = np.argmin(abs(la_e - m / 60))
         if abs(la_e[i] - m / 60) > 2e-5: continue
-        ax.plot([E0, E0 + 25 * K * 2.5], [ns[i]] * 2, color='#1f5fbf', lw=0.6, zorder=17)
-        ax.plot([E1, E1 - 25 * K * 2.5], [ns[i]] * 2, color='#1f5fbf', lw=0.6, zorder=17)
-        ax.text(E0 + 30 * K * 2.5, ns[i], dms(m / 60, 'N' if m >= 0 else 'S'), fontsize=4.3, ha='left', va='center', color='#1f5fbf', path_effects=HALO_S, zorder=17)
+        ax.plot([E0, E0 + 25 * K * 2.5], [ns[i]] * 2, color=PAL['latlon'], lw=0.6, zorder=17)
+        ax.plot([E1, E1 - 25 * K * 2.5], [ns[i]] * 2, color=PAL['latlon'], lw=0.6, zorder=17)
+        ax.text(E0 + 30 * K * 2.5, ns[i], dms(m / 60, 'N' if m >= 0 else 'S'), fontsize=4.3, ha='left', va='center', color=PAL['latlon'], path_effects=HALO_S, zorder=17)
 
-    # ------------------------------------------------------------------ title
-    sc = f'{scale:,}'.replace(',', ' ')
-    gzd = mgrs(lat, lon, 0)
-    P.text(MX0, PH - 4.2, (title or f'MAP  {lat:.4f}°N  {lon:.4f}°E').upper(), fontsize=12.5, fontweight='bold', va='top')
-    P.text(MX0, PH - 9.4, f'LAND NAVIGATION MAP   1 : {sc}', fontsize=6.8, va='top')
-    P.text(MX0 + MW, PH - 4.2, f'UTM {G.zone}N · WGS 84 · MGRS {gzd[:3]} {gzd[3:5]}', fontsize=6.6, ha='right', va='top', fontweight='bold')
-    P.text(MX0 + MW, PH - 9.4, f'CONTOUR INTERVAL {CI} m (index {5 * CI} m)', fontsize=6.2, ha='right', va='top')
+    # map text: smaller overall, and smaller still at smaller scales where the sheet is busier; 4 pt floor for the field
+    TS = min(0.95, max(0.7, 0.9 - (scale - 10000) / 150000))
+    for t in ax.texts:
+        t.set_fontsize(max(4.0, t.get_fontsize() * TS)); t.set_clip_on(True)     # labels near the edge stay inside the frame
 
-    # scale bar
-    unit = scale / 100          # metres per 10 mm
-    bx0, by0 = MX0 + 13, 35.2
-    for i in range(5): P.add_patch(Rectangle((bx0 + i * 2, by0), 2, 1.3, fc='black' if i % 2 == 0 else 'white', ec='black', lw=0.35))
-    for i in range(5): P.add_patch(Rectangle((bx0 + 10 + i * 10, by0), 10, 1.3, fc='white' if i % 2 == 0 else 'black', ec='black', lw=0.35))
-    fmt = lambda v: f'{v / 1000:g} km' if v >= 1000 else f'{v:g} m'
-    for i, xx in enumerate([bx0] + [bx0 + 10 * k for k in range(1, 7)]):
-        v = unit if i == 0 else unit * (i - 1)
-        P.text(xx, by0 + 1.8, fmt(v) if i in (0, 6) else (f'{v:g}' if v < 1000 else f'{v / 1000:g}'), fontsize=5.0, ha='center', va='bottom')
-    P.text(MX0, by0 + 0.6, f'1:{sc}', fontsize=6.4, fontweight='bold', va='center')
-    P.text(bx0 + 66, by0 + 2.2, f'1 cm = {fmt(scale / 100)}  ·  1 mm = {fmt(scale / 1000)}  ·  grid square 1 km = {1e6 / scale:g} mm', fontsize=5.4, va='center')
-    P.text(bx0 + 66, by0 - 0.6, ('Edge ticks every 100 m  ·  ' if scale <= 30000 else '') + f"blue ticks: every {tick_min:g}' of lat/long", fontsize=5.0, va='center', color='#333')
+    # ------------------------------------------------------------------ front: margin info
+    def emm(e): return MX0 + (e - E0) / scale * 1000
+    def nmm(n): return MY0 + (n - N0) / scale * 1000
+    for i, e in enumerate(GX):
+        s = f'{e:06d}'; lbl = '$^{' + s[0] + '}$' + s[1:3]
+        P.text(emm(e), MY0 - 1.2, lbl + ('$^{000\\mathrm{m}E}$' if i == 0 else ''), fontsize=6.5, ha='center', va='top', fontweight='bold')
+        P.text(emm(e), MY0 + MH + 1.2, lbl, fontsize=6.5, ha='center', va='bottom', fontweight='bold')
+    for n in GY:
+        s = f'{n:07d}'; lbl = '$^{' + s[:2] + '}$' + s[2:4]
+        P.text(MX0 - 1.2, nmm(n), lbl, fontsize=6.5, ha='right', va='center', fontweight='bold')
+        P.text(MX0 + MW + 1.2, nmm(n), lbl, fontsize=6.5, ha='left', va='center', fontweight='bold')
+    if scale <= 30000:     # 100 m ticks around the frame
+        for e in range(int(math.ceil(E0 / 100)) * 100, int(E1) + 1, 100):
+            if e % 1000 == 0: continue
+            t = 1.0 if e % 500 else 1.6
+            for y0, d in ((MY0, -t), (MY0 + MH, t)): P.plot([emm(e)] * 2, [y0, y0 + d], color='black', lw=0.4)
+            if e % 500 == 0 and scale <= 15000:
+                for y0, va in ((MY0 - 1.8, 'top'), (MY0 + MH + 1.8, 'bottom')): P.text(emm(e), y0, '5', fontsize=4.2, ha='center', va=va, color='#444')
+        for n in range(int(math.ceil(N0 / 100)) * 100, int(N1) + 1, 100):
+            if n % 1000 == 0: continue
+            t = 1.0 if n % 500 else 1.6
+            for x0, d in ((MX0, -t), (MX0 + MW, t)): P.plot([x0, x0 + d], [nmm(n)] * 2, color='black', lw=0.4)
+            if n % 500 == 0 and scale <= 15000:
+                P.text(MX0 - 2.2, nmm(n), '5', fontsize=4.2, ha='right', va='center', color='#444')
+                P.text(MX0 + MW + 2.2, nmm(n), '5', fontsize=4.2, ha='left', va='center', color='#444')
 
-    # ------------------------------------------------------------------ legend
-    cols = [MX0, MX0 + 40, MX0 + 80]
-    st = {'c': 0, 'y': 31.0}
-
-    def row(draw, text):
-        x, y = cols[st['c']], st['y']
-        draw(x, y); P.text(x + 9.5, y, text, fontsize=5.1, va='center')
-        st['y'] -= 3.15
-        if st['y'] < 3: st['c'] += 1; st['y'] = 31.0
-
-    def Ln(c, w, ls='-', casing=None):
-        def d(x, y):
-            if casing: P.plot([x, x + 8], [y, y], color='black', lw=casing, solid_capstyle='butt')
-            P.plot([x, x + 8], [y, y], color=c, lw=w, ls=ls, solid_capstyle='butt')
-        return d
-
-    def Ar(fc, hatch=None, ec='none'):
-        def d(x, y): P.add_patch(Rectangle((x, y - 1.3), 8, 2.6, fc=fc, ec=ec, hatch=hatch, lw=0))
-        return d
-
-    def D(fn): return fn
-    row(Ln('#e8473a', 2.2, casing=3.0), 'Main road')
-    row(Ln('#f6a54a', 1.85, casing=2.6), 'Secondary road')
-    row(Ln('#ffe680', 1.45, casing=2.2), 'Tertiary road')
-    row(Ln('white', 1.0, casing=1.7), 'Minor road')
-    row(Ln('black', 0.55), 'Service road, access')
-    row(Ln('black', 0.85, ls=(0, (4, 1.6))), 'Track (unpaved)')
-    row(Ln('black', 0.6, ls=(0, (1.8, 1.4))), 'Footpath / trail')
-    row(D(lambda x, y: (P.plot([x, x + 8], [y, y], color='#e0201b', lw=2.6, alpha=0.55, solid_capstyle='butt'),
-                        P.plot([x, x + 8], [y, y], color='black', lw=0.6, ls=(0, (1.8, 1.4))))), 'Marked hiking route')
-    row(D(lambda x, y: P.text(x + 4, y, 'Trail name', fontsize=4.3, style='italic', color='#7a1a10', ha='center', va='center')), 'Trail name (OSM)')
-
-    def cable(x, y):
-        P.plot([x, x + 8], [y, y], color='black', lw=0.9)
-        for xx in (x + 2.5, x + 5.5): P.plot([xx, xx], [y - 0.9, y + 0.9], color='black', lw=0.9)
-    row(cable, 'Cable car / lift')
-    row(D(lambda x, y: (P.plot([x, x + 8], [y, y], color='#333', lw=0.45), P.plot([x + 1, x + 4, x + 7], [y] * 3, 'o', ms=1.3, color='#333'))), 'Power line, pylons')
-    row(D(lambda x, y: (P.plot([x, x + 8], [y + 0.7, y + 0.7], color=C_WATER, lw=1.4), P.plot([x, x + 8], [y - 0.7, y - 0.7], color=C_WATER, lw=0.75))), 'River / stream')
-    row(Ar(C_WOOD), 'Woods / forest')
-    row(Ar(C_SCRUB, hatch='....', ec='#8fbf6a'), 'Scrub, bushes')
-
-    def bld(x, y):
-        P.add_patch(Rectangle((x, y - 1.3), 8, 2.6, fc=C_BUILT, lw=0))
-        for xx in (x + 1, x + 4.2): P.add_patch(Rectangle((xx, y - 0.8), 2, 1.6, fc='#3c3c3c', lw=0))
-    row(bld, 'Built-up, buildings')
-    row(D(lambda x, y: (P.plot([x, x + 8], [y + 0.7, y + 0.7], color=C_CONT, lw=0.68), P.plot([x, x + 8], [y - 0.7, y - 0.7], color=C_CONT, lw=0.27))), f'Contours {5 * CI} m / {CI} m')
-
-    def cliff(x, y):
-        P.plot([x, x + 8], [y + 0.6, y + 0.6], color='black', lw=0.8)
-        for xx in np.arange(x + 0.5, x + 8, 1.1): P.plot([xx, xx], [y + 0.6, y - 0.6], color='black', lw=0.5)
-    row(cliff, 'Cliff, rock face')
-    row(D(lambda x, y: (P.plot(x + 2, y, '^', ms=4.2, color='black'), P.text(x + 4, y, '1066', fontsize=4.5, va='center', fontweight='bold'))), 'Summit, height')
-    row(D(lambda x, y: (P.plot(x + 2, y, 'o', ms=1.4, color='black'), P.text(x + 3.2, y, '873', fontsize=4.5, va='center'))), 'Spot height (DEM)')
-
-    def cross(x, y):
-        P.plot([x + 2, x + 2], [y - 1.4, y + 1.4], color='black', lw=1.2); P.plot([x + 1.1, x + 2.9], [y + 0.5, y + 0.5], color='black', lw=1.2)
-        P.plot([x + 6, x + 6], [y - 1.0, y + 1.0], color='black', lw=0.8); P.plot([x + 5.4, x + 6.6], [y + 0.4, y + 0.4], color='black', lw=0.8)
-        P.plot(x + 6, y - 1.0, 'o', ms=1.4, color='black')
-    row(cross, 'Large cross / church')
-
-    def mast(x, y):
-        P.plot([x + 1, x + 2, x + 3], [y - 1.3, y + 1.3, y - 1.3], color='black', lw=0.8)
-        P.plot(x + 6, y, 'o', ms=2.8, mfc='white', mec='black', mew=0.7); P.plot(x + 6, y, 'o', ms=0.9, color='black')
-    row(mast, 'Comms mast / tower')
-
-    def hut(x, y):
-        P.plot(x + 2, y, 's', ms=3.0, mfc='white', mec='black', mew=0.7); P.plot(x + 2, y + 0.9, '^', ms=2.2, color='black')
-        P.plot(x + 6, y, marker=(3, 0, 0), ms=2.6, mfc='white', mec='black', mew=0.5, ls='none')
-    row(hut, 'Mountain hut / shelter')
-    row(D(lambda x, y: (P.plot(x + 2, y, 'o', ms=2.6, mfc='white', mec=C_WATER, mew=0.8), P.plot(x + 6, y, 'o', ms=2.2, mfc=C_WATER, mec='white', mew=0.3))), 'Spring / drinking water')
-
-    def view(x, y):
-        P.plot(x + 2, y, marker=(5, 1, 0), ms=4.0, mfc='white', mec='black', mew=0.5)
-        P.plot(x + 6, y, 's', ms=3.0, mfc='none', mec='black', mew=0.6); P.plot(x + 6, y, 'x', ms=2.0, color='black', mew=0.5)
-    row(view, 'Viewpoint / ruin')
-
-    def info(x, y):
-        P.plot(x + 2, y, 's', ms=2.6, mfc='#f5d000', mec='black', mew=0.5); P.text(x + 2, y, 'i', fontsize=3.6, ha='center', va='center', fontweight='bold')
-        P.plot(x + 6, y, marker='$\\pi$', ms=3.6, color='#2d6a1f', ls='none')
-    row(info, 'Info board / picnic site')
-
-    def park(x, y):
-        P.text(x + 2, y, 'P', fontsize=5.4, fontweight='bold', color='white', ha='center', va='center', bbox=dict(boxstyle='square,pad=0.15', fc='#1f5fbf', ec='none'))
-        P.plot(x + 6, y, marker='|', ms=3.5, mew=1.2, color='black', ls='none')
-    row(park, 'Parking / gate')
-    row(D(lambda x, y: (P.plot([x, x + 8], [y, y], color='black', lw=0.45), P.plot([x + 4, x + 4], [y - 1.3, y + 1.3], color='black', lw=0.45))), '1 km UTM grid line')
-
-    # ------------------------------------------------------------------ north diagram
     clat, clon = G.inv.transform((E0 + E1) / 2, (N0 + N1) / 2)[::-1]
     dec, dchg, year = declination(clat, clon, when=when)
     conv = G.convergence(clat, clon)
     gma = dec - conv
-    NX = MX0 + 121
-    P.text(NX, 32.4, 'NORTH DIAGRAM', fontsize=6.0, fontweight='bold', va='top')
-    bx, by, Lh = NX + 6, 13.0, 15
+    gm = round(mils(abs(gma)))
+    add_mag = gma >= 0
+    if magnorth:        # magnetic-north lines every 30 mm of paper: lay the compass edge along one to set it
+        g = math.radians(gma); sp = 30 * scale / 1000; R = math.hypot(E1 - E0, N1 - N0)
+        cx, cy = (E0 + E1) / 2, (N0 + N1) / 2
+        for k in range(-int(R // sp) - 1, int(R // sp) + 2):
+            px, py = cx + k * sp * math.cos(g), cy - k * sp * math.sin(g)
+            ax.plot([px - R * math.sin(g), px + R * math.sin(g)], [py - R * math.cos(g), py + R * math.cos(g)],
+                    color=PAL['latlon'], lw=0.4, zorder=11.5)
+    sc = f'{scale:,}'.replace(',', ' ')
+    fmt = lambda v: f'{v / 1000:g} km' if v >= 1000 else f'{v:g} m'
+    full = (title or 'Map').strip()
+    short = short_name(full)
+
+    yb = 8.6                                   # bottom info row: name, scale bar, key numbers
+    nt = P.text(MX0, yb, short + (f'   ·   {sheet_no}' if n_sheets > 1 else ''), fontsize=10, fontweight='bold', va='center')
+    x = MX0 + nt.get_window_extent(fig.canvas.get_renderer()).width / fig.dpi * 25.4 + 4
+    if n_sheets > 1:        # where this sheet sits in the series; centred a bit high so it keeps the 6 mm edge
+        x = _index(P, x, yb + 0.7, series, labels, sheet_no, MW / MH, PAL['hl']) + 4
+    unit = scale / 100          # metres per 10 mm
+    bx0, by0 = max(MX0 + 42, x), yb - 0.65
+    for i in range(5): P.add_patch(Rectangle((bx0 + i * 2, by0), 2, 1.3, fc='black' if i % 2 == 0 else 'white', ec='black', lw=0.35))
+    for i in range(5): P.add_patch(Rectangle((bx0 + 10 + i * 10, by0), 10, 1.3, fc='white' if i % 2 == 0 else 'black', ec='black', lw=0.35))
+    for i, xx in enumerate([bx0] + [bx0 + 10 * k for k in range(1, 7)]):
+        v = unit if i == 0 else unit * (i - 1)
+        P.text(xx, by0 + 1.7, fmt(v) if i in (0, 6) else (f'{v:g}' if v < 1000 else f'{v / 1000:g}'), fontsize=4.6, ha='center', va='bottom')
+    P.text(MX0 + MW, yb, (f"1 : {sc}  ·  1 mm = {fmt(scale / 1000)}  ·  contours {CI} m  ·  "
+                          f"MAG → GRID {'+' if add_mag else '−'} {gm} mils\n"
+                          f"Print at 100 %  ·  © OpenStreetMap contributors, Copernicus DEM  ·  legend on back"),
+           fontsize=5.0, ha='right', va='center', linespacing=1.5)
+
+    # ------------------------------------------------------------------ back: everything else
+    bfig = plt.figure(figsize=(PW * MM, PH * MM))
+    B = bfig.add_axes([0, 0, 1, 1]); B.set_axis_off(); B.set_xlim(0, PW); B.set_ylim(0, PH)
+    X0 = 14
+    gzd = mgrs(clat, clon, 0)
+    B.text(X0, PH - 12, full.upper(), fontsize=15, fontweight='bold', va='top')
+    B.text(X0, PH - 20, f'LAND NAVIGATION MAP   1 : {sc}' + (f'   ·   SHEET {sheet_no}  (set of {n_sheets})' if n_sheets > 1 else '')
+           + (f'   ·   front label "{short}"' if short != full.upper() else ''), fontsize=8, va='top')
+    B.text(X0, PH - 24.5, f'UTM {G.zone}N · WGS 84 · MGRS {gzd[:3]} {gzd[3:5]}  ·  contour interval {CI} m (index {5 * CI} m)  ·  '
+           f'sheet centre {clat:.5f}° N {clon:.5f}° E  ·  OSM data {osm.timestamp}  ·  made {when:%Y-%m-%d}',
+           fontsize=6.2, va='top', color='#333')
+
+    LX, LY, STEP, PER_COL, CW = X0, PH - 36, 3.7, 16, 46
+    B.text(LX, LY + 4, 'LEGEND', fontsize=7.5, fontweight='bold', va='center')
+    st = {'c': 0, 'r': 0}
+
+    def row(draw, text):
+        x, y = LX + st['c'] * CW, LY - st['r'] * STEP
+        draw(x, y); B.text(x + 9.5, y, text, fontsize=6.0, va='center')
+        st['r'] += 1
+        if st['r'] == PER_COL: st['c'] += 1; st['r'] = 0
+
+    def Ln(c, w, ls='-', casing=None):
+        def d(x, y):
+            if casing: B.plot([x, x + 8], [y, y], color='black', lw=casing, solid_capstyle='butt')
+            B.plot([x, x + 8], [y, y], color=c, lw=w, ls=ls, solid_capstyle='butt')
+        return d
+
+    def Ar(fc, hatch=None, ec='none'):
+        def d(x, y): B.add_patch(Rectangle((x, y - 1.3), 8, 2.6, fc=fc, ec=ec, hatch=hatch, lw=0))
+        return d
+
+    def D(fn): return fn
+    row(Ln(PAL['r1'], 2.2, casing=3.0), 'Main road')
+    row(Ln(PAL['r2'], 1.85, casing=2.6), 'Secondary road')
+    row(Ln(PAL['r3'], 1.45, casing=2.2), 'Tertiary road')
+    row(Ln('white', 1.0, casing=1.7), 'Minor road')
+    row(Ln('black', 0.55), 'Service road, access')
+    row(Ln('black', 0.85, ls=(0, (4, 1.6))), 'Track (unpaved)')
+    row(Ln('black', 0.6, ls=(0, (1.8, 1.4))), 'Footpath / trail')
+    row(D(lambda x, y: (B.plot([x, x + 8], [y, y], color=PAL['route'], lw=2.6, alpha=0.55, solid_capstyle='butt'),
+                        B.plot([x, x + 8], [y, y], color='black', lw=0.6, ls=(0, (1.8, 1.4))))), 'Marked hiking route')
+    row(D(lambda x, y: B.text(x + 4, y, 'Trail name', fontsize=4.3, style='italic', color=PAL['trail'], ha='center', va='center')), 'Trail name (OSM)')
+
+    def cable(x, y):
+        B.plot([x, x + 8], [y, y], color='black', lw=0.9)
+        for xx in (x + 2.5, x + 5.5): B.plot([xx, xx], [y - 0.9, y + 0.9], color='black', lw=0.9)
+    row(cable, 'Cable car / lift')
+    row(D(lambda x, y: (B.plot([x, x + 8], [y, y], color='#333', lw=0.45), B.plot([x + 1, x + 4, x + 7], [y] * 3, 'o', ms=1.3, color='#333'))), 'Power line, pylons')
+    row(D(lambda x, y: (B.plot([x, x + 8], [y + 0.7, y + 0.7], color=C_WATER, lw=1.4), B.plot([x, x + 8], [y - 0.7, y - 0.7], color=C_WATER, lw=0.75))), 'River / stream')
+    row(Ar(C_WOOD), 'Woods / forest')
+    row(Ar(C_SCRUB, hatch='....', ec=PAL['scrub_ec']), 'Scrub, bushes')
+    if fields:
+        row(D(lambda x, y: B.add_patch(Rectangle((x, y - 1.3), 8, 2.6, fc=PAL['open'], ec=PAL['open_ec'], lw=0.25))), 'Open field, meadow')
+
+    def bld(x, y):
+        B.add_patch(Rectangle((x, y - 1.3), 8, 2.6, fc=C_BUILT, ec=PAL['built_ec'], hatch=PAL['built_hatch'], lw=0))
+        for xx in (x + 1, x + 4.2): B.add_patch(Rectangle((xx, y - 0.8), 2, 1.6, fc='#3c3c3c', lw=0))
+    row(bld, 'Built-up, buildings')
+    row(D(lambda x, y: (B.plot([x, x + 8], [y + 0.7, y + 0.7], color=C_CONT, lw=0.68), B.plot([x, x + 8], [y - 0.7, y - 0.7], color=C_CONT, lw=0.27))), f'Contours {5 * CI} m / {CI} m')
+
+    def cliff(x, y):
+        B.plot([x, x + 8], [y + 0.6, y + 0.6], color='black', lw=0.8)
+        for xx in np.arange(x + 0.5, x + 8, 1.1): B.plot([xx, xx], [y + 0.6, y - 0.6], color='black', lw=0.5)
+    row(cliff, 'Cliff, rock face')
+    if show_fence:
+        def fence(x, y):
+            B.plot([x, x + 8], [y + 0.7, y + 0.7], color='black', lw=0.4)
+            for xx in (x + 1.5, x + 4, x + 6.5): B.plot([xx, xx], [y + 0.4, y + 1.0], color='black', lw=0.4)
+            B.plot([x, x + 8], [y - 0.8, y - 0.8], color='#333', lw=1.0)
+        row(fence, 'Fence / wall')
+    row(D(lambda x, y: (B.plot(x + 2, y, '^', ms=4.2, color='black'), B.text(x + 4, y, '1066', fontsize=4.5, va='center', fontweight='bold'))), 'Summit, height')
+    row(D(lambda x, y: (B.plot(x + 2, y, 'o', ms=1.4, color='black'), B.text(x + 3.2, y, '873', fontsize=4.5, va='center'))), 'Spot height (DEM)')
+
+    def cross(x, y):
+        B.plot([x + 2, x + 2], [y - 1.4, y + 1.4], color='black', lw=1.2); B.plot([x + 1.1, x + 2.9], [y + 0.5, y + 0.5], color='black', lw=1.2)
+        B.plot([x + 6, x + 6], [y - 1.0, y + 1.0], color='black', lw=0.8); B.plot([x + 5.4, x + 6.6], [y + 0.4, y + 0.4], color='black', lw=0.8)
+        B.plot(x + 6, y - 1.0, 'o', ms=1.4, color='black')
+    row(cross, 'Large cross / church')
+
+    def mast(x, y):
+        B.plot([x + 1, x + 2, x + 3], [y - 1.3, y + 1.3, y - 1.3], color='black', lw=0.8)
+        B.plot(x + 6, y, 'o', ms=2.8, mfc='white', mec='black', mew=0.7); B.plot(x + 6, y, 'o', ms=0.9, color='black')
+    row(mast, 'Comms mast / tower')
+
+    def hut(x, y):
+        B.plot(x + 2, y, 's', ms=3.0, mfc='white', mec='black', mew=0.7); B.plot(x + 2, y + 0.9, '^', ms=2.2, color='black')
+        B.plot(x + 6, y, marker=(3, 0, 0), ms=2.6, mfc='white', mec='black', mew=0.5, ls='none')
+    row(hut, 'Mountain hut / shelter')
+    row(D(lambda x, y: (B.plot(x + 2, y, 'o', ms=2.6, mfc='white', mec=C_WATER, mew=0.8), B.plot(x + 6, y, 'o', ms=2.2, mfc=C_WATER, mec='white', mew=0.3))), 'Spring / drinking water')
+
+    def view(x, y):
+        B.plot(x + 2, y, marker=(5, 1, 0), ms=4.0, mfc='white', mec='black', mew=0.5)
+        B.plot(x + 6, y, 's', ms=3.0, mfc='none', mec='black', mew=0.6); B.plot(x + 6, y, 'x', ms=2.0, color='black', mew=0.5)
+    row(view, 'Viewpoint / ruin')
+
+    def info(x, y):
+        B.plot(x + 2, y, 's', ms=2.6, mfc=PAL['info'], mec='black', mew=0.5); B.text(x + 2, y, 'i', fontsize=3.6, ha='center', va='center', fontweight='bold')
+        B.plot(x + 6, y, marker='$\\pi$', ms=3.6, color=PAL['picnic'], ls='none')
+    row(info, 'Info board / picnic site')
+
+    def park(x, y):
+        B.text(x + 2, y, 'P', fontsize=5.4, fontweight='bold', color='white', ha='center', va='center', bbox=dict(boxstyle='square,pad=0.15', fc=PAL['park'], ec='none'))
+        B.plot(x + 6, y, marker='|', ms=3.5, mew=1.2, color='black', ls='none')
+    row(park, 'Parking / gate')
+    row(D(lambda x, y: (B.plot([x, x + 8], [y, y], color='black', lw=0.45), B.plot([x + 4, x + 4], [y - 1.3, y + 1.3], color='black', lw=0.45))), '1 km UTM grid line')
+    if checkpoints:
+        row(D(lambda x, y: (B.plot(x + 4, y, 'o', ms=9, mfc='none', mec=PAL['cp'], mew=0.8), B.plot(x + 4, y, 'o', ms=1, color=PAL['cp']))), 'Checkpoint (numbered)')
+    if tracks:
+        row(D(lambda x, y: B.plot([x, x + 8], [y, y], color=PAL['track'], lw=2.0, alpha=0.75 if mono else 0.6,
+                                  ls=(0, (3, 1.5)) if mono else '-', solid_capstyle='butt')), 'Your GPS track')
+    if magnorth:
+        row(D(lambda x, y: B.plot([x + 3, x + 5], [y - 1.3, y + 1.3], color=PAL['latlon'], lw=0.5)), 'Magnetic-north line')
+    assert st['c'] * PER_COL + st['r'] <= 2 * PER_COL, 'legend would run into the north diagram'
+    notes_y = LY - PER_COL * STEP - 2
+    B.text(LX, notes_y, (('Edge ticks every 100 m.  ' if scale <= 30000 else '')
+                         + f"{'Grey' if mono else 'Blue'} ticks: every {tick_min:g}' of latitude / longitude.  "
+                         + f'1 cm = {fmt(scale / 100)}, 1 mm = {fmt(scale / 1000)}, 1 km grid square = {1e6 / scale:g} mm.'
+                         + ('  Magnetic-north lines every 30 mm.' if magnorth else '')),
+           fontsize=5.8, va='top', color='#333')
+
+    # north diagram, right of the legend
+    NX = LX + 2 * CW + 8
+    B.text(NX, LY + 4, 'NORTH DIAGRAM', fontsize=7.5, fontweight='bold', va='center')
+    bx, by, Lh = NX + 6, LY - 30, 22
 
     def ray(ang, length, **kw):
         a = math.radians(ang); x1, y1 = bx + length * math.sin(a), by + length * math.cos(a)
-        P.plot([bx, x1], [by, y1], color='black', **kw); return x1, y1
+        B.plot([bx, x1], [by, y1], color='black', **kw); return x1, y1
     sgn = lambda v: 1 if v >= 0 else -1
-    xt, yt = ray(-7 * sgn(conv), Lh, lw=0.7); P.plot(xt, yt + 0.9, marker='*', ms=4.2, color='black')
-    P.text(xt - 1.2 * sgn(conv), yt + 0.8, 'TN', fontsize=4.8, ha='right' if conv >= 0 else 'left', va='center')
-    xg, yg = ray(0, Lh, lw=0.7); P.add_patch(Rectangle((xg - 0.7, yg), 1.4, 1.4, fc='black', lw=0))
-    P.text(xg + 1.2, yg + 1.5, 'GN', fontsize=4.8, fontweight='bold', va='center')
+    xt, yt = ray(-7 * sgn(conv), Lh, lw=0.8); B.plot(xt, yt + 0.9, marker='*', ms=5, color='black')
+    B.text(xt - 1.2 * sgn(conv), yt + 0.8, 'TN', fontsize=5.5, ha='right' if conv >= 0 else 'left', va='center')
+    xg, yg = ray(0, Lh, lw=0.8); B.add_patch(Rectangle((xg - 0.8, yg), 1.6, 1.6, fc='black', lw=0))
+    B.text(xg + 1.4, yg + 1.7, 'GN', fontsize=5.5, fontweight='bold', va='center')
     am = 22 * sgn(gma)
-    xm, ym = ray(am, Lh, lw=0.7); a = math.radians(am)
-    P.add_patch(MPoly([[xm, ym], [xm - 2.4 * math.sin(a) - 0.8 * math.cos(a), ym - 2.4 * math.cos(a) + 0.8 * math.sin(a)],
-                       [xm - 2.4 * math.sin(a), ym - 2.4 * math.cos(a)]], closed=True, fc='black', lw=0))
-    P.text(xm + 0.8, ym, 'MN', fontsize=4.8, va='bottom')
-    P.text(bx + 3.2, by + 3.6, f"GMA {deg_min(abs(gma))}\n{mils(abs(gma)):.0f} mils", fontsize=4.3, va='center')
+    xm, ym = ray(am, Lh, lw=0.8); a = math.radians(am)
+    B.add_patch(MPoly([[xm, ym], [xm - 2.8 * math.sin(a) - 0.9 * math.cos(a), ym - 2.8 * math.cos(a) + 0.9 * math.sin(a)],
+                       [xm - 2.8 * math.sin(a), ym - 2.8 * math.cos(a)]], closed=True, fc='black', lw=0))
+    B.text(xm + 0.8, ym, 'MN', fontsize=5.5, va='bottom')
+    B.text(bx + 3.5, by + 4.5, f"GMA {deg_min(abs(gma))}\n{mils(abs(gma)):.0f} mils", fontsize=5.2, va='center')
     ew = 'E' if dec >= 0 else 'W'
-    gm = round(mils(abs(gma)))
-    add_mag = gma >= 0
-    P.text(NX + 16, 28.6, (f"Declination {deg_min(abs(dec))} {ew} ({mils(abs(dec)):.0f} mils)\n"
-                          f"WMM2025, {when:%b %Y}, {'+' if dchg >= 0 else '−'}{abs(dchg) * 60:.0f}' /yr\n"
-                          f"Grid convergence {deg_min(abs(conv))}\n"
-                          f"MAG → GRID: {'+' if add_mag else '−'} {gm} mils\nGRID → MAG: {'−' if add_mag else '+'} {gm} mils\n(angles exaggerated)"),
-           fontsize=4.5, va='top', linespacing=1.3)
+    B.text(NX + 22, LY, (f"Declination {deg_min(abs(dec))} {ew} ({mils(abs(dec)):.0f} mils)\n"
+                         f"WMM2025, {when:%b %Y}, {'+' if dchg >= 0 else '−'}{abs(dchg) * 60:.0f}' /yr\n"
+                         f"Grid convergence {deg_min(abs(conv))}\n\n"
+                         f"MAG → GRID: {'+' if add_mag else '−'} {gm} mils\nGRID → MAG: {'−' if add_mag else '+'} {gm} mils\n"
+                         f"(angles exaggerated; NATO mils, 6400 = 360°)"),
+           fontsize=5.8, va='top', linespacing=1.35)
 
-    # grid reference example: highest named summit in the frame, else the centre
+    # grid reference how-to, worked on a real point of this sheet: the highest named summit, else the centre
     cand = [p for p in points if p[0] == 'peak' and inframe(p[1], p[2]) and p[3]]
     def ele(p):
         try: return float(p[4])
@@ -552,20 +980,40 @@ def render(lat, lon, osm, dem, out_pdf, scale=25000, paper='A4', orientation='la
     if cand:
         ex = max(cand, key=ele); exn, exe, exnm = ex[3] + (f' ▲{ex[4]}' if ex[4] else ''), ex[1], ex[2]
     else:
-        exn, exe, exnm = 'Map centre', (E0 + E1) / 2, (N0 + N1) / 2
+        exn, exe, exnm = 'Sheet centre', (E0 + E1) / 2, (N0 + N1) / 2
     lo_x, la_x = G.inv.transform(exe, exnm)
     mg = mgrs(la_x, lo_x, 5); gz, sq, e5, n5 = mg[:3], mg[3:5], mg[5:10], mg[10:15]
-    P.text(NX, 10.4, 'GRID REFERENCE', fontsize=6.0, fontweight='bold', va='top')
-    P.text(NX, 7.4, (f"RIGHT then UP. Ruler: 1 mm = {fmt(scale / 1000)}.\n{exn}:  {sq} {e5[:4]} {n5[:4]} (10 m)\nFull: {gz} {sq} {e5} {n5}"),
-           fontsize=4.6, va='top', linespacing=1.3)
-    P.text(PW - 3.0, MY0, (f"© OpenStreetMap contributors (ODbL), data {osm.timestamp}  ·  Relief: Copernicus DEM GLO-30 © DLR e.V. 2010-2014, "
-                           f"© Airbus DS 2014-2018, provided under COPERNICUS by the EU and ESA\nNot an official map; verify on the ground.  "
-                           f"PRINT AT 100 % / ACTUAL SIZE on {paper} — check: 1 km grid square = {1e6 / scale:g} mm."),
-           fontsize=4.2, rotation=90, rotation_mode='anchor', ha='left', va='bottom', linespacing=1.35, color='#333')
+    GY0 = notes_y - 10
+    B.text(LX, GY0 + 4, 'GRID REFERENCE', fontsize=7.5, fontweight='bold', va='center')
+    B.text(LX, GY0, (f"Read RIGHT, then UP.  Ruler: 1 mm = {fmt(scale / 1000)}.\n"
+                     f"Example: {exn}\n"
+                     f"  1. Vertical grid line left of it: {e5[:2]}.  Measure right: {int(e5[2:4]) * 10} m "
+                     f"= {int(e5[2:4]) * 10 / (scale / 1000):g} mm  →  {e5[:4]}\n"
+                     f"  2. Horizontal line below it: {n5[:2]}.  Measure up: {int(n5[2:4]) * 10} m "
+                     f"= {int(n5[2:4]) * 10 / (scale / 1000):g} mm  →  {n5[:4]}\n"
+                     f"  8-figure (10 m): {sq} {e5[:4]} {n5[:4]}     full MGRS (1 m): {gz} {sq} {e5} {n5}"),
+           fontsize=5.8, va='top', linespacing=1.45)
 
-    fig.savefig(out_pdf)
-    png = out_pdf[:-4] + '.png'
-    fig.savefig(png, dpi=preview_dpi)
-    plt.close(fig)
-    return dict(pdf=out_pdf, png=png, frame=[E0, E1, N0, N1], corners=L['corners'], declination=dec, gma=gma,
-                grid_mag_mils=gm, spots=len(spots), features=len(feats), osm_date=osm.timestamp)
+    PY0 = GY0 - 30
+    land = PW > PH
+    B.text(LX, PY0 + 4, 'PRINTING', fontsize=7.5, fontweight='bold', va='center')
+    B.text(LX, PY0, (f"Paper: {paper} {'landscape' if land else 'portrait'}, double-sided, flip on {'short' if land else 'long'} edge.\n"
+                     f"Scale: 100 % / actual size, no 'fit to page'.  Check: 1 km grid square = {1e6 / scale:g} mm on the front.\n"
+                     f"This PDF: {n_sheets} sheet{'s' if n_sheets > 1 else ''}, {total_pages} pages"
+                     + (f"; last page = route card (one side)" if has_card else '') + ".  "
+                     f"This sheet: page {page_no} (front), {page_no + 1} (back)"
+                     + (f", {page_no + 2}–{page_no + 1 + trail_pages} trail profiles" if trail_pages else '') + ".\n"
+                     f"Test-print one sheet first."),
+           fontsize=5.8, va='top', linespacing=1.45)
+    if ov:      # landscape: right column under the north diagram; portrait: full width under the printing notes
+        x, y0, x1, y1 = (NX, 30, PW - 14, LY - 40) if land else (X0, 30, PW - 14, PY0 - 26)
+        B.text(x, y1 + 4, f'SHEET LAYOUT  ·  this is sheet {sheet_no}', fontsize=7.5, fontweight='bold', va='center')
+        _draw_overview(bfig, [x / PW, y0 / PH, (x1 - x) / PW, (y1 - y0) / PH], ov, frames, labels, sheet_no, PAL)
+
+    B.text(X0, 12, (f"© OpenStreetMap contributors (ODbL), data {osm.timestamp}.  Relief: Copernicus DEM GLO-30 © DLR e.V. 2010-2014, "
+                    f"© Airbus DS 2014-2018, provided under COPERNICUS by the EU and ESA.\n"
+                    f"Not an official map; verify on the ground."),
+           fontsize=5.2, va='bottom', linespacing=1.5, color='#333')
+
+    return fig, bfig, dict(declination=dec, gma=gma, grid_mag_mils=gm, spots=len(spots), features=len(feats),
+                           osm_date=osm.timestamp)
