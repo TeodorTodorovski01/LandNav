@@ -23,7 +23,11 @@ Makes printable military-style land-nav / hiking maps (vector PDF, A4/A3) from r
   magnorth (magnetic-north lines), tracks (user GPS tracks). Sheet numbers = matrix order over the series' bounding box
   (`sheet_numbers`). 2+ checkpoints add a last 'route card' page (legs in mils, climb).
   Trail pages: after each sheet's back, height profiles of the trails on it (your tracks, OSM marked routes, named
-  paths >= 500 m on the sheet): on-sheet part solid, rest grey with the sheet number it is on. Padded with a blank page
+  paths >= 500 m on the sheet), filled by gradient band (GRADE_BANDS, own hiking bands, not a standard);
+  line solid on this sheet, dotted on sheet N, dashed off map; each off-sheet stretch has boundary lines + a labelled
+  <-> span. Profiles numbered per sheet; red dot = where the trail enters this sheet (or starts), violet = leaves
+  (or ends), both numbered on the map front and marked on the profile (`_marks`, `_dot`; overlap strips count). Strip below: OSM sac_scale (SAC T1-T6),
+  faint trail, steps (nearest tagged way within 15 m). Times: DIN 33466 (`hike_time`), also on route-card legs. Padded with a blank page
   to an even count so duplex printing stays aligned (`_trail_data` once per series, `_trail_page` per page).
 - `mapmaker/data.py`: OSM import/query and DEM tile download/merge/sampling.
 - `mapmaker/tracks.py`: read GPX / FIT (also .gz, .zip from Garmin Connect / Strava exports). Tracks live only in

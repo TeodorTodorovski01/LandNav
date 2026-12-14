@@ -12,7 +12,7 @@ from PIL import Image
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
-from mapmaker.render import layout, render, sheet_numbers, short_name  # noqa: E402
+from mapmaker.render import GRADE_BANDS, SAC, hike_time, layout, render, sheet_numbers, short_name  # noqa: E402
 from mapmaker.tracks import read_track, semicircles  # noqa: E402
 
 LAT, LON = 41.9651, 21.3949          # Krstovar, Vodno
@@ -58,6 +58,14 @@ def test_read_gpx_gz_zip():
     assert semicircles(2 ** 31) == 180
 
 
+def test_hike_time_and_grades():
+    assert abs(hike_time(8, 0, 0) - 2) < 1e-9                 # DIN 33466: 4 km/h on the flat
+    assert abs(hike_time(4, 600, 0) - 2.5) < 1e-9             # 2 h up + half of 1 h flat
+    assert hike_time(4, 0, 600) < hike_time(4, 600, 0)        # down is faster than up
+    assert np.digitize([20 / 20 * 4, 12, 25, 40], GRADE_BANDS).tolist() == [0, 2, 4, 5]
+    assert SAC['hiking'] == 1 and SAC['demanding_mountain_hiking'] == 3 and SAC['difficult_alpine_hiking'] == 6
+
+
 def test_neighbour_sheets_line_up():
     for scale, orient in ((10000, 'portrait'), (25000, 'landscape')):
         a = layout(LAT, LON, scale, 'A4', orient)
@@ -87,6 +95,7 @@ def test_render_series():
         pages = len(re.findall(rb'/Type\s*/Page(?!s)', open(pdf, 'rb').read()))
         assert pages == info['pages'] and pages % 2 == 1, pages      # sheets keep even page counts, + route card
         assert info['trails_png'], 'the GPS track crosses sheet 1: it needs a trail page'
+        assert info['trails_sac'], 'Vodno paths carry OSM sac_scale: some trail must show a SAC grade'
         assert len(info['pngs']) == len(sheets)
         assert [c['n'] for c in info['checkpoints']] == [1, 2]
         for png in info['pngs'] + [info['back_png'], info['route_png'], info['trails_png']]:
