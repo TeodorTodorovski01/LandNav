@@ -67,6 +67,7 @@
   <label class="ck"><input type="checkbox" id="fences"> Fences &amp; walls (1:30 000 and larger)</label>
   <label class="ck"><input type="checkbox" id="mono"> Black &amp; white print</label>
   <label class="ck"><input type="checkbox" id="magnorth"> Magnetic-north lines</label>
+  <label class="ck"><input type="checkbox" id="steep" checked> Steep slopes (over 30°)</label>
 
   <label>Sheets (click one to select it)</label>
   <div class="row">
@@ -238,7 +239,7 @@ $('go').addEventListener('click', async () => {
   const body = { lat: centre.lat, lon: centre.lng, ...params(), title: $('title').value.trim(), canopy: +$('canopy').value,
     fields: $('fields').checked, fences: $('fences').checked, mono: $('mono').checked,
     checkpoints: cps.map(c => [c.ll.lat, c.ll.lng]), sheets: sheets.map(s => [s.c, s.r]),
-    tracks: tracks.map(t => ({ name: t.name, segs: t.segs })), magnorth: $('magnorth').checked };
+    tracks: tracks.map(t => ({ name: t.name, segs: t.segs })), magnorth: $('magnorth').checked, steep: $('steep').checked };
   try {
     const r = await fetch('/api/render', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     const j = await r.json();

@@ -20,7 +20,8 @@ Makes printable military-style land-nav / hiking maps (vector PDF, A4/A3) from r
   >= 6 mm from the paper edge (else print dialogs "fit to page" and the scale breaks). `render(sheets=[(col,row)...])`
   makes a series in one PDF; neighbours overlap 1 cm; front shows a small sheet-layout diagram, back an overview map
   of all sheets (current one highlighted) and printing notes. Options: fields, fences, mono (B&W palette), checkpoints,
-  magnorth (magnetic-north lines), tracks (user GPS tracks). Sheet numbers = matrix order over the series' bounding box
+  magnorth (magnetic-north lines), steep (hatch slopes > 30°), tracks (user GPS tracks).
+  Back page has a romer (1 km ruler at sheet scale, `_romer`) above the credits. Sheet numbers = matrix order over the series' bounding box
   (`sheet_numbers`). 2+ checkpoints add a last 'route card' page (legs in mils, climb).
   Trail pages: after each sheet's back, height profiles of the trails on it (your tracks, OSM marked routes, named
   paths >= 500 m on the sheet), filled by gradient band (GRADE_BANDS, own hiking bands, not a standard);
@@ -29,6 +30,8 @@ Makes printable military-style land-nav / hiking maps (vector PDF, A4/A3) from r
   (or ends), both numbered on the map front and marked on the profile (`_marks`, `_dot`; overlap strips count). Strip below: OSM sac_scale (SAC T1-T6),
   faint trail, steps (nearest tagged way within 15 m). Times: DIN 33466 (`hike_time`), also on route-card legs. Padded with a blank page
   to an even count so duplex printing stays aligned (`_trail_data` once per series, `_trail_page` per page).
+- `mapmaker/trails.py`: trail pages (`_trail_data`, `_trail_page`, `_marks`, `_dot`), DIN 33466 `hike_time`, gradient
+  bands, SAC map. Profile only if on the sheet: your track any length, marked route >= 200 m, named path >= 1 km.
 - `mapmaker/data.py`: OSM import/query and DEM tile download/merge/sampling.
 - `mapmaker/tracks.py`: read GPX / FIT (also .gz, .zip from Garmin Connect / Strava exports). Tracks live only in
   the browser and the render request; never stored on disk (personal location data).
@@ -44,9 +47,10 @@ Makes printable military-style land-nav / hiking maps (vector PDF, A4/A3) from r
 - Checked against OSM summit heights: the DEM gives Krstovar 1062 vs 1066, Abedište 1040 vs 1044, Orašec 927 vs 941.
 
 ## Status / next steps
-- Not yet tested against real downloads from Geofabrik / AWS. The chat environment had no internet, so it was tested with a stand-in DEM.
-  First job: `python setup_data.py`, then render a Vodno sheet and check it.
-- Ideas: printed romer scale, steep-slope shading, 5 m contours at 1:10k.
+- Real Geofabrik + Copernicus data downloaded and rendering checked (Krstovar grid ref verified with pyproj).
+- Still untested: a double-sided paper print (1 km square = 100 mm at 1:10k, front/back alignment, dot and romer
+  sizes) and a real Garmin Connect "Export Original" .zip / FIT file.
+- Skipped: 5 m contours at 1:10k (30 m DEM can't support them).
 
 ## Run
 ```bash

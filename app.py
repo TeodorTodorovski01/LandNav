@@ -43,6 +43,7 @@ class Req(BaseModel):
     sheets: list[tuple[int, int]] = [(0, 0)]     # (col, row) sheet offsets from the start sheet
     tracks: list[Track] = []                     # kept in the browser only: never stored on disk
     magnorth: bool = False
+    steep: bool = False
 
 
 @app.get('/api/footprint')
@@ -74,7 +75,7 @@ def do_render(r: Req):
             info = render(r.lat, r.lon, osm, dem, pdf, scale=r.scale, paper=r.paper, orientation=r.orientation,
                           title=r.title, canopy=r.canopy, fields=r.fields, fences=r.fences, mono=r.mono,
                           checkpoints=r.checkpoints, sheets=r.sheets, tracks=[t.model_dump() for t in r.tracks],
-                          magnorth=r.magnorth)
+                          magnorth=r.magnorth, steep=r.steep)
         except Exception as ex:
             raise HTTPException(500, f'{type(ex).__name__}: {ex}')
     url = lambda p: '/output/' + os.path.basename(p)

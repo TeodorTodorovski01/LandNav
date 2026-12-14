@@ -20,6 +20,7 @@ if __name__ == '__main__':
     ap.add_argument('--title')
     ap.add_argument('--canopy', type=float, default=5.0, help='metres to lower woods by (DEM sees tree tops); 0 = off')
     ap.add_argument('--fields', action='store_true', help='show open fields / meadows')
+    ap.add_argument('--steep', action='store_true', help='hatch slopes over 30 degrees')
     ap.add_argument('--fences', action='store_true', help='show fences and walls (1:30 000 and larger)')
     ap.add_argument('--mono', action='store_true', help='black & white print style')
     ap.add_argument('-o', '--out', default='map.pdf')
@@ -27,5 +28,5 @@ if __name__ == '__main__':
     osm = OsmDB(os.path.join(HERE, 'data', 'osm.sqlite'))
     dem = Dem(os.path.join(HERE, 'data', 'dem'))
     info = render(a.lat, a.lon, osm, dem, a.out, scale=a.scale, paper=a.paper, orientation=a.orient,
-                  title=a.title, canopy=a.canopy, fields=a.fields, fences=a.fences, mono=a.mono)
+                  title=a.title, canopy=a.canopy, fields=a.fields, fences=a.fences, mono=a.mono, steep=a.steep)
     print(info)

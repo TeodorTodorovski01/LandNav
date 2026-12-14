@@ -12,8 +12,9 @@ from PIL import Image
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
-from mapmaker.render import GRADE_BANDS, SAC, hike_time, layout, render, sheet_numbers, short_name  # noqa: E402
+from mapmaker.render import layout, render, sheet_numbers, short_name  # noqa: E402
 from mapmaker.tracks import read_track, semicircles  # noqa: E402
+from mapmaker.trails import GRADE_BANDS, SAC, hike_time  # noqa: E402
 
 LAT, LON = 41.9651, 21.3949          # Krstovar, Vodno
 HAVE_DATA = os.path.exists(os.path.join(ROOT, 'data', 'osm.sqlite'))
@@ -89,7 +90,7 @@ def test_render_series():
     for scale, orient, mono, sheets in cases:
         pdf = os.path.join(out, f'{scale}{orient}.pdf')
         info = render(LAT, LON, osm, dem, pdf, scale=scale, orientation=orient, title='Vodno Krstovar Test Sheet 7',
-                      fields=True, fences=True, mono=mono, sheets=sheets, magnorth=True,  # every option: legend fits
+                      fields=True, fences=True, mono=mono, sheets=sheets, magnorth=True, steep=True,  # every option: legend fits
                       tracks=[read_track(GPX, 'a.gpx')],
                       checkpoints=[(41.9640, 21.3930), (41.9660, 21.3990), (41.90, 21.30)])   # 3rd is off every sheet
         pages = len(re.findall(rb'/Type\s*/Page(?!s)', open(pdf, 'rb').read()))
