@@ -40,6 +40,26 @@ def download(url, path, quiet=False):
     return path
 
 
+def refresh_osm(data_dir, have_date, region='europe/macedonia', log=print):
+    """Fetch the newest Geofabrik extract if it is newer than `have_date` (YYYY-MM-DD) and rebuild osm.sqlite.
+    Builds into a temp file and swaps it in, so a running app keeps reading the old DB until it reopens.
+    Returns True if the DB was replaced."""
+    import email.utils
+    url = GEOFABRIK.format(region=region)
+    req = urllib.request.Request(url, method='HEAD', headers={'User-Agent': 'landnav-mapmaker/1.0'})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        remote = email.utils.parsedate_to_datetime(r.headers['Last-Modified']).date().isoformat()
+    if have_date and remote <= have_date:
+        log(f'OSM data is current ({have_date})'); return False
+    pbf = os.path.join(data_dir, region.replace('/', '_') + '-latest.osm.pbf')
+    if os.path.exists(pbf): os.remove(pbf)
+    log(f'downloading OSM extract of {remote}'); download(url, pbf, quiet=True)
+    tmp = os.path.join(data_dir, 'osm.new.sqlite')
+    log('importing (Pi: ~15-30 min)'); build_osm_db(pbf, tmp)
+    os.replace(tmp, os.path.join(data_dir, 'osm.sqlite'))
+    return True
+
+
 # ---------------------------------------------------------------------------------------------------------- OSM
 def _clean(t):
     return {k: v for k, v in t.items() if not k.startswith(DROP_TAGS)}

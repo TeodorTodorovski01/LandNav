@@ -147,6 +147,30 @@ def _stats(t, m):
     return both.sum() * STEP_M / 1000, dh[dh > 0].sum(), abs(dh[dh < 0].sum())
 
 
+def _time_strip(A, x0, x1, y, D, H, dmax):
+    """Walking time along the profile (DIN 33466, left to right), under the km axis: alternating 15-min blocks,
+    taller ticks at 30 min and 1 h. Climbs make the blocks shorter, so they are uneven on purpose."""
+    m = ~np.isnan(D)                                              # NaN = break between track segments
+    D, H = D[m], H[m]
+    dh = np.nan_to_num(np.diff(H))
+    up, dn = np.r_[0, np.cumsum(np.clip(dh, 0, None))], np.r_[0, np.cumsum(np.clip(-dh, 0, None))]
+    h, v = D / 4, up / 300 + dn / 500
+    T = np.maximum(h, v) + np.minimum(h, v) / 2                   # hours from the start, never decreasing
+    X = lambda d: x0 + d / dmax * (x1 - x0)
+    q = np.arange(0, T[-1] + 1e-9, 0.25)
+    xs = [X(np.interp(t, T, D)) for t in q] + [X(D[-1])]
+    for k in range(len(xs) - 1):
+        A.add_patch(Rectangle((xs[k], y), xs[k + 1] - xs[k], 1.0, fc='white' if k % 2 else '#333', ec='#333', lw=0.3))
+    last = -1e9
+    for t, x in zip(q, xs):
+        if t and t % 0.5 == 0:
+            A.plot([x, x], [y - (1.6 if t % 1 == 0 else 0.9), y + 1.0], color='black', lw=0.6 if t % 1 == 0 else 0.4)
+            if x - last >= 5 and x1 - x >= 3:
+                A.text(x, y - 1.8, f'{t:.0f} h' if t % 1 == 0 else f'{int(t)}:30', fontsize=4.8, ha='center', va='top')
+                last = x
+    A.text(x0 - 1.5, y + 0.5, 'time', fontsize=5.0, ha='right', va='center')
+
+
 def _marks(trails, idx):
     """Profile number, where each trail enters and leaves sheet idx (its first and last sample on the sheet,
     overlap strips included): [(no, (E, N) start, (E, N) end), ...]."""
@@ -201,7 +225,8 @@ def _trail_page(L, title, label, idx, labels, trails, PAL, k, no0=1):
     A.add_patch(Rectangle((x, y - 1.3), 5, 2.6, fc='white', ec='#333', lw=0.3, hatch='////')); A.text(x + 6, y, 'faint trail', fontsize=5.6, va='center')
     y -= 5
     A.text(X0, y, 'Time: DIN 33466 (4 km/h flat, 300 m/h up, 500 m/h down, no breaks).  Heights: 30 m elevation model, '
-                  'smoothed over ~100 m, so short steep steps don\'t show.', fontsize=5.6, va='center', color='#333')
+                  'smoothed over ~100 m, so short steep steps don\'t show.\nTime strip under each profile: 15-min blocks walking left to right '
+                  '(long tick 1 h, short 30 min); shorter blocks = climbing.', fontsize=5.6, va='center', color='#333')
     y -= 9
     ph, gap = (30, 18) if PH > PW else (26, 17)
     for no, t in enumerate(trails, no0):
@@ -273,5 +298,6 @@ def _trail_page(L, title, label, idx, labels, trails, PAL, k, no0=1):
         ax.set_xlabel('km', fontsize=5.5, labelpad=1); ax.set_ylabel('m', fontsize=5.5, labelpad=2, rotation=0, va='center')
         ax.grid(lw=0.3, color='#cccccc')
         for sp in ax.spines.values(): sp.set_linewidth(0.4)
+        _time_strip(A, X0 + 8, PW - X0, top - ph - 8.5, D, H, dmax)
         y = top - ph - gap
     return fig

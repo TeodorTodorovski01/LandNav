@@ -47,6 +47,34 @@ HALO = [pe.withStroke(linewidth=1.7, foreground='white')]
 HALO_S = [pe.withStroke(linewidth=1.2, foreground='white')]
 
 
+def render_weather(lat, lon, osm, dem, out_pdf, scale=25000, paper='A4', orientation='landscape', title=None,
+                   sheets=((0, 0),), mono=False, when=None, **_):
+    """Just the weather page of a series, as a one-page PDF (a fresh forecast without reprinting the maps).
+    Extra keyword args (the rest of a saved render request) are ignored."""
+    sheets = sorted({(int(c), int(r)) for c, r in sheets}, key=lambda s: (-s[1], s[0]))
+    Ls = [layout(lat, lon, scale, paper, orientation, c, r) for c, r in sheets]
+    clat, clon = np.mean([c[0] for L in Ls for c in L['corners']]), np.mean([c[1] for L in Ls for c in L['corners']])
+    ele = float(np.nan_to_num(dem.sample(np.array([clon]), np.array([clat]))[0]))
+    fig = AD.weather_page(Ls[0], title, [L['corners'] for L in Ls], sheet_numbers(sheets), clat, clon, ele, osm,
+                          when or dt.date.today(), mono)
+    fig.savefig(out_pdf); plt.close(fig)
+    return out_pdf
+
+
+def fingerprint(osm, lat, lon, scale=25000, paper='A4', orientation='landscape', sheets=((0, 0),), **_):
+    """What the map was drawn from: a hash of every OSM feature in the series' footprint, plus counts for a
+    human summary. Same data -> same hash, even after a re-import."""
+    import hashlib, json
+    Ls = [layout(lat, lon, scale, paper, orientation, int(c), int(r)) for c, r in sheets]
+    la = [c[0] for L in Ls for c in L['corners']]; lo = [c[1] for L in Ls for c in L['corners']]
+    feats = osm.query(min(lo), min(la), max(lo), max(la))
+    rows = sorted(json.dumps([f['properties'], f['geometry']], sort_keys=True) for f in feats)
+    trails = [f for f in feats if f['properties'].get('highway') in ('path', 'footway', 'track', 'bridleway', 'steps')
+              or f['properties'].get('_routes')]
+    return dict(hash=hashlib.sha1('\n'.join(rows).encode()).hexdigest(), features=len(feats), trails=len(trails),
+                osm_date=osm.timestamp)
+
+
 def contour_interval(scale):
     return 10 if scale <= 30000 else 20 if scale <= SMALL else 50 if scale <= 100000 else 100
 
@@ -303,6 +331,8 @@ def _romer(A, x0, y0, scale):
         if m % major == 0:
             A.text(x0 + mm(m), y0 + 3.6, f'{m // major}', fontsize=5, ha='center', va='bottom')
     A.plot([x0, x0 + mm(km * 1000)], [y0, y0], color='black', lw=0.6)
+    A.text(x0, y0 - 1.0, (f'PRINT CHECK: 0 to {int(km * 1000) // major} ({km:g} km) on this ruler must measure {mm(km * 1000):g} mm.  Shorter (e.g. {mm(km * 1000) * 0.975:.0f} mm) = the printer '
+                          'shrank the page ("fit to page"): reprint at 100 % / actual size.'), fontsize=5.4, va='top', fontweight='bold')
     A.text(x0, y0 + 8.4, (f'ROMER 1 : {scale:,}'.replace(',', ' ') + f'  (each small tick = {minor} m, numbers = {'hundreds of m' if major == 100 else 'km'}).  '
                           f'0 on the grid line, read the distance to your point: e.g. {(ex := int(km * 7) if major == 100 else 7)} + 1 small tick = {ex * major + minor} m.  '
                           'Valid only if printed at 100 %.'), fontsize=5.4, va='bottom', color='#333')
@@ -1061,7 +1091,7 @@ def _sheet(L, lat, lon, osm, dem, title, canopy, when, fields, fences, mono, che
         _draw_overview(bfig, [x / PW, y0 / PH, (x1 - x) / PW, (y1 - y0) / PH], ov, frames, labels, sheet_no, PAL)
 
     _timescale(B, X0, 12 if clipboard else 21, scale, PW - 14)
-    _romer(B, X0, 26 if clipboard else 35, scale)
+    _romer(B, X0, 29.5 if clipboard else 38.5, scale)
     if not clipboard: _credits(B, X0, osm)
 
     return fig, bfig, dict(points=[p for p in points if inframe(p[1], p[2])], declination=dec, gma=gma, grid_mag_mils=gm, spots=len(spots), features=len(feats),

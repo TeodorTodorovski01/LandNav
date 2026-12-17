@@ -5,7 +5,9 @@
 - Clipboard mode (2026-12-18): trails on the map's back, legend on the next sheet, flip-up printing.
 
 - Walking-time ruler under the romer; add-on pages (field sheet, weather) (2026-12-18).
+- Time strip under each trail profile; print-check line under the romer; saved maps on the Pi with
+  Weather update / Map update (OSM refresh from Geofabrik, fingerprint compare) (2026-12-18).
 
 ## Next
-- Saved maps on the Pi + 'weather update' / 'map update' buttons (asked 2026-12-18, design open).
+- Deploy: `pip install osmium` on the Pi, then test one Map update there (import time, RAM on the Pi 3B).
 - Paper-test clipboard mode (see TESTING.md), then deploy to the Pi.

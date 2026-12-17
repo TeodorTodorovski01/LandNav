@@ -33,6 +33,11 @@
   #hits a:hover { background:#fff; } #hits small { color:var(--muted); }
   .hint { position:absolute; z-index:500; top:10px; left:50%; transform:translateX(-50%); background:#fff; padding:6px 10px;
           border-radius:6px; box-shadow:0 1px 4px #0003; font-size:12px; pointer-events:none; }
+  #saved { margin-top:18px; border-top:1px solid var(--line); padding-top:10px; }
+  .saved-map { border-bottom:1px solid var(--line); padding:8px 0; font-size:12px; }
+  .saved-map a { color:var(--acc); margin-right:8px; }
+  .saved-map button { width:auto; padding:5px 7px; margin:6px 4px 0 0; font-size:12px; }
+  .saved-map button.ghost { margin-top:6px; }
   @media (max-width: 800px) { body { grid-template-columns:1fr; grid-template-rows:auto 60vh; } #map { height:60vh; } }
 </style>
 </head>
@@ -120,6 +125,7 @@
   <div class="info" id="status"></div>
   <div id="result"></div>
   <div class="hist" id="hist"></div>
+  <section id="saved"><h1>Saved maps</h1><div id="savedlist" class="info">Loading…</div><div id="jobstatus" class="info"></div></section>
 </aside>
 <div style="position:relative">
   <div id="map"></div>
@@ -148,6 +154,35 @@ function shortName(s) {   // same rule as mapmaker/render.py short_name()
   return (s.match(/\d+|\p{L}+/gu) || []).map(w => /^\d+$/.test(w) ? w : w[0]).join('').toUpperCase();
 }
 const $ = id => document.getElementById(id);
+async function loadSaved() {
+  const box = $('savedlist'), maps = await fetch('/api/maps').then(r => r.json());
+  box.innerHTML = '';
+  if (!maps.length) { box.textContent = 'No saved maps yet.'; return; }
+  maps.forEach(m => {
+    const card = document.createElement('div'); card.className = 'saved-map';
+    const title = document.createElement('b'); title.textContent = m.title || m.id; card.appendChild(title);
+    const info = document.createElement('div'); info.textContent = `${new Date(m.created).toLocaleString()} · OSM ${m.osm_date || 'unknown'}`; card.appendChild(info);
+    [...m.files].reverse().forEach(f => {
+      const a = document.createElement('a'); a.href = `/maps/${encodeURIComponent(m.id)}/${encodeURIComponent(f.name)}`;
+      a.target = '_blank'; a.textContent = f.kind === 'map' ? f.name : 'Weather ' + f.created.slice(5, 16).replace('T', ' '); card.appendChild(a);
+    });
+    const button = (label, fn, ghost = false) => { const b = document.createElement('button'); b.textContent = label; if (ghost) b.className = 'ghost'; b.onclick = fn; card.appendChild(b); };
+    button('Weather update', async () => { try { const r = await fetch(`/api/maps/${encodeURIComponent(m.id)}/weather`, { method:'POST' }); const j = await r.json(); if (!r.ok) throw Error(j.detail); await loadSaved(); } catch(e) { $('jobstatus').textContent = 'Error: ' + e.message; } });
+    button('Map update', async () => {
+      const r = await fetch(`/api/maps/${encodeURIComponent(m.id)}/update`, { method:'POST' }), j = await r.json();
+      if (!r.ok) { $('jobstatus').textContent = j.detail || 'Could not start update'; return; }
+      $('jobstatus').textContent = 'Starting update…'; pollJob();
+    });
+    button('Delete', async () => { if (!confirm(`Delete “${m.title || m.id}” and its saved PDFs?`)) return;
+      const r = await fetch(`/api/maps/${encodeURIComponent(m.id)}`, { method:'DELETE' }); if (r.ok) loadSaved(); });
+    box.appendChild(card);
+  });
+}
+async function pollJob() {
+  const j = await fetch('/api/job').then(r => r.json());
+  $('jobstatus').textContent = j.state === 'running' ? j.step : (j.result?.message || (j.state === 'error' ? 'Update failed' : '')) + (j.result?.trails ? ` (trails ${j.result.trails[0]} → ${j.result.trails[1]}, features ${j.result.features[0]} → ${j.result.features[1]})` : '');
+  if (j.state === 'running') setTimeout(pollJob, 3000); else if (j.state === 'done' || j.state === 'error') loadSaved();
+}
 const params = () => ({ scale: +$('scale').value, paper: $('paper').value, orientation: $('orient').value });
 
 function setCentre(ll) {
@@ -290,6 +325,7 @@ $('go').addEventListener('click', async () => {
     const j = await r.json();
     if (!r.ok) throw new Error(j.detail || r.statusText);
     drawCps(j.checkpoints);
+    loadSaved();
     $('status').textContent = `Done. Declination ${j.declination}° · grid↔magnetic ${j.grid_mag_mils} mils · OSM data ${j.osm_date}`;
     $('result').innerHTML = `<a href="${j.pdf}" target="_blank">Open PDF (front + back)</a><a href="${j.back_png}" target="_blank" style="margin-left:14px">Back page</a>`
       + (j.route_png ? `<a href="${j.route_png}" target="_blank" style="margin-left:14px">Route card</a>` : '')
@@ -303,6 +339,7 @@ $('go').addEventListener('click', async () => {
   }
   $('go').disabled = false;
 });
+loadSaved();
 </script>
 </body>
 </html>

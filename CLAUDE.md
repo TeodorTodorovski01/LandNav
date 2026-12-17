@@ -30,7 +30,9 @@ Makes printable military-style land-nav / hiking maps (vector PDF, A4/A3) from r
   line solid on this sheet, dotted on sheet N, dashed off map; each off-sheet stretch has boundary lines + a labelled
   <-> span. Profiles numbered per sheet; red dot = where the trail enters this sheet (or starts), violet = leaves
   (or ends), both labelled P1, P2… on the map front (P, not T: SAC grades are T1-T6; plain numbers = checkpoints) and marked on the profile (`_marks`, `_dot`; overlap strips count). Strip below: OSM sac_scale (SAC T1-T6),
-  faint trail, steps (nearest tagged way within 15 m). Times: DIN 33466 (`hike_time`), also on route-card legs. Padded with a blank page
+  faint trail, steps (nearest tagged way within 15 m). Times: DIN 33466 (`hike_time`), also on route-card legs. Under each
+  profile a time strip (`_time_strip`): cumulative DIN time along the trail, 15-min blocks, ticks at 30 min / 1 h.
+  Romer has a bold PRINT CHECK line (ruler length in mm; the user's print shop once shrank to 97.5 %). Padded with a blank page
   to an even count so duplex printing stays aligned (`_trail_data` once per series, `_trail_page` per page).
 - Small scales (`scale > SMALL` = 50 000, i.e. 1:100 000 and 1:250 000): overview maps. No trail pages / P dots, no
   buildings or service roads (1:250k: also no minor roads, tracks, paths), contours 50 m / 100 m, 10 km grid at 1:250k
@@ -38,8 +40,8 @@ Makes printable military-style land-nav / hiking maps (vector PDF, A4/A3) from r
 - `mapmaker/trails.py`: trail pages (`_trail_data`, `_trail_page`, `_marks`, `_dot`), DIN 33466 `hike_time`, gradient
   bands, SAC map. Profile only if on the sheet: your track any length, marked route >= 200 m, named path >= 1 km (both × scale/10 000 below 1:10 000).
 - `mapmaker/data.py`: OSM import/query and DEM tile download/merge/sampling.
-- `mapmaker/tracks.py`: read GPX / FIT (also .gz, .zip from Garmin Connect / Strava exports). Tracks live only in
-  the browser and the render request; never stored on disk (personal location data).
+- `mapmaker/tracks.py`: read GPX / FIT (also .gz, .zip from Garmin Connect / Strava exports). Tracks are stored in
+  `maps/` with the saved map, on the user's own Pi.
 - `mapmaker/geo.py`: projections, MGRS, declination, Macedonian Cyrillic→Latin transliteration.
 - Search: `OsmDB.search()` (data.py) = in-memory index of named peaks/huts/places/trails/routes/water, Latin or Cyrillic,
   accents ignored, built at app start in a thread; `GET /api/search?q=`; box at top of the UI centres the sheet on a hit.
