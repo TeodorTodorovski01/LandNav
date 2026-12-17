@@ -20,6 +20,7 @@ os.makedirs(OUT, exist_ok=True)
 app = FastAPI(title='landnav-mapmaker')
 osm = OsmDB(os.path.join(HERE, 'data', 'osm.sqlite'))
 dem = Dem(os.path.join(HERE, 'data', 'dem'))
+threading.Thread(target=osm.search, args=('warm up',), daemon=True).start()    # build the search index now (~20 s on the Pi)
 lock = threading.Lock()          # matplotlib is not thread-safe: one map at a time
 
 
@@ -44,6 +45,14 @@ class Req(BaseModel):
     tracks: list[Track] = []                     # kept in the browser only: never stored on disk
     magnorth: bool = False
     steep: bool = False
+    unnamed: bool = False                        # trail pages for unnamed paths / tracks too
+    landmarks: bool = True                       # ring far-visible landmarks for resection
+    places: bool = True                          # town / village / district names
+
+
+@app.get('/api/search')
+def search(q: str):
+    return osm.search(q[:60])
 
 
 @app.get('/api/footprint')
@@ -55,7 +64,7 @@ def footprint(lat: float, lon: float, scale: int = 25000, paper: str = 'A4', ori
 
 @app.post('/api/render')
 def do_render(r: Req):
-    if r.paper not in ('A4', 'A3') or r.orientation not in ('landscape', 'portrait') or not 2000 <= r.scale <= 100000 \
+    if r.paper not in ('A4', 'A3') or r.orientation not in ('landscape', 'portrait') or not 2000 <= r.scale <= 250000 \
             or len(r.checkpoints) > 30 or not 1 <= len(r.sheets) <= 9 or len(set(r.sheets)) != len(r.sheets) \
             or any(abs(c) > 4 or abs(w) > 4 for c, w in r.sheets) or len(r.tracks) > 20 \
             or sum(len(sg) for t in r.tracks for sg in t.segs) > 200_000 \
@@ -75,7 +84,7 @@ def do_render(r: Req):
             info = render(r.lat, r.lon, osm, dem, pdf, scale=r.scale, paper=r.paper, orientation=r.orientation,
                           title=r.title, canopy=r.canopy, fields=r.fields, fences=r.fences, mono=r.mono,
                           checkpoints=r.checkpoints, sheets=r.sheets, tracks=[t.model_dump() for t in r.tracks],
-                          magnorth=r.magnorth, steep=r.steep)
+                          magnorth=r.magnorth, steep=r.steep, places=r.places, unnamed=r.unnamed, landmarks=r.landmarks)
         except Exception as ex:
             raise HTTPException(500, f'{type(ex).__name__}: {ex}')
     url = lambda p: '/output/' + os.path.basename(p)
@@ -109,5 +118,8 @@ app.mount('/static', StaticFiles(directory=os.path.join(HERE, 'static')), name='
 if __name__ == '__main__':
     import uvicorn
     import webbrowser
-    threading.Timer(1.5, webbrowser.open, ['http://127.0.0.1:8000']).start()
-    uvicorn.run(app, host='127.0.0.1', port=8000)
+    host = os.environ.get('LANDNAV_HOST', '127.0.0.1')      # Pi: LANDNAV_HOST=0.0.0.0 (see landnav.service)
+    port = int(os.environ.get('LANDNAV_PORT', '8000'))
+    if host == '127.0.0.1':
+        threading.Timer(1.5, webbrowser.open, [f'http://127.0.0.1:{port}']).start()
+    uvicorn.run(app, host=host, port=port)

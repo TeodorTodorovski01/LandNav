@@ -11,9 +11,9 @@ import matplotlib.pyplot as plt
 import matplotlib.patheffects as pe
 from matplotlib.backends.backend_pdf import PdfPages
 from matplotlib.collections import LineCollection
-from matplotlib.patches import PathPatch, Polygon as MPoly, Rectangle
+from matplotlib.patches import Circle, PathPatch, Polygon as MPoly, Rectangle
 from matplotlib.path import Path
-from scipy.ndimage import gaussian_filter, maximum_filter
+from scipy.ndimage import gaussian_filter, maximum_filter, minimum_filter
 from shapely.geometry import LineString, box, shape
 
 from .geo import Grid, declination, deg_min, latin, mgrs, mils
@@ -25,19 +25,21 @@ PAPER = {'A4': (210, 297), 'A3': (297, 420)}
 # front-page margins (mm). All ink stays >= 6 mm from the paper edge: closer and print dialogs switch
 # to "fit to page", which shrinks the sheet and breaks the 1 km = N mm scale.
 SIDE, BAND, TOP = 13, 17, 11
+SMALL = 50000                          # smaller than this (1:100k, 1:250k): overview map, no trail pages, fewer details
+FINE = 7500                            # at this scale and larger, 1 km = 133+ mm: draw a 100 m grid too
 OVERLAP_MM = 10                       # neighbouring sheets share 1 cm of paper
 
 COLOR = dict(wood='#c4e3a6', scrub='#e3f0d0', scrub_ec='#8fbf6a', orch_ec='#6aa84f', built='#ecdcd2', built_ec='none',
              built_hatch=None, open='#f7f0c4', open_ec='none', cont='#a15c25', water='#1f78c8', water_fill='#a6d4f2',
              water_hatch=None, route='#e0201b', r1='#e8473a', r2='#f6a54a', r3='#ffe680', latlon='#1f5fbf',
-             info='#f5d000', picnic='#2d6a1f', park='#1f5fbf', trail='#7a1a10', cp='#c8188c', hl='#b4321e', track='#00939b', steep='#333333', shade=1.0, start='#e00000', end='#9b30ff', dot_edge='white',
+             info='#f5d000', picnic='#2d6a1f', park='#1f5fbf', trail='#7a1a10', cp='#c8188c', hl='#b4321e', track='#00939b', steep='#333333', shade=1.0, start='#e00000', end='#9b30ff', dot_edge='white', mark='#7b2cbf',
              grade=('#1a9850', '#91cf60', '#fee08b', '#fc8d59', '#d73027', '#7f0000'),
              sac={1: '#f2c400', 2: '#e2001a', 3: '#e2001a', 4: '#0063b0', 5: '#0063b0', 6: '#0063b0'})
 # black & white print: tell areas apart by pattern and lines by width/dash, not by shade alone
 MONO = dict(wood='#dcdcdc', scrub='white', scrub_ec='#555', orch_ec='#555', built='white', built_ec='#999',
             built_hatch='////', open='white', open_ec='#999', cont='#8c8c8c', water='#555', water_fill='white',
             water_hatch='-----', route='#808080', r1='#808080', r2='#b4b4b4', r3='#e6e6e6', latlon='#444',
-            info='white', picnic='black', park='black', trail='#222', cp='black', hl='black', track='#555', steep='black', shade=0.6, start='black', end='white', dot_edge='black',
+            info='white', picnic='black', park='black', trail='#222', cp='black', hl='black', track='#555', steep='black', shade=0.6, start='black', end='white', dot_edge='black', mark='black',
             grade=('#f0f0f0', '#d4d4d4', '#b4b4b4', '#8f8f8f', '#5f5f5f', '#2e2e2e'),
             sac={1: '#e0e0e0', 2: '#8a8a8a', 3: '#8a8a8a', 4: '#3c3c3c', 5: '#3c3c3c', 6: '#3c3c3c'})
 HALO = [pe.withStroke(linewidth=1.7, foreground='white')]
@@ -61,7 +63,8 @@ def layout(lat, lon, scale=25000, paper='A4', orientation='landscape', col=0, ro
     fw_mm, fh_mm = pw - 2 * SIDE, ph - BAND - TOP
     g = Grid(lat, lon)
     ec, nc = g.fwd.transform(lon, lat)
-    w_m, h_m = round(fw_mm * scale / 1000 / 10) * 10, round(fh_mm * scale / 1000 / 10) * 10
+    # whole 10 m, rounded DOWN so the frame never grows into the 6 mm ink margin (1:5 000: 10 m = 2 mm)
+    w_m, h_m = (math.floor(v * scale / 1e4 + 1e-9) * 10 for v in (fw_mm, fh_mm))
     ov = OVERLAP_MM * scale / 1000
     e0 = round((ec - w_m / 2) / 10) * 10 + col * (w_m - ov)
     n0 = round((nc - h_m / 2) / 10) * 10 + row * (h_m - ov)
@@ -168,7 +171,7 @@ def _draw_overview(fig, rect, ov, frames, labels, cur, PAL):
 
 def render(lat, lon, osm, dem, out_pdf, scale=25000, paper='A4', orientation='landscape', title=None,
            canopy=5.0, when=None, preview_dpi=130, fields=False, fences=False, mono=False, checkpoints=(),
-           sheets=((0, 0),), tracks=(), magnorth=False, steep=False):
+           sheets=((0, 0),), tracks=(), magnorth=False, steep=False, places=True, unnamed=False, landmarks=True):
     """Render a series of sheets into one PDF: per sheet front, back, then trail-profile pages (padded to an even
     count for duplex), and a last route-card page if there are 2+ checkpoints. PNG previews: every front (name.png, or name_<sheet no>.png for a series), the first
     back (name_back.png) and the route card (name_route.png).
@@ -181,10 +184,10 @@ def render(lat, lon, osm, dem, out_pdf, scale=25000, paper='A4', orientation='la
     ov = _overview_data(G, frames, osm, dem) if len(sheets) > 1 else None     # same for every back page
     has_card = len(checkpoints) >= 2
     PAL = MONO if mono else COLOR
-    trails = _trail_data(G, frames, osm, dem, tracks)
+    trails = _trail_data(G, frames, osm, dem, tracks, unnamed) if scale <= SMALL else []
     per_sheet = []          # trails drawn on each sheet's profile page(s): your tracks, marked routes, named paths
     for i in range(len(Ls)):
-        on = sorted((t for t in trails if t['inside'][i].sum() * STEP_M >= MIN_ON_SHEET[t['kind']]),
+        on = sorted((t for t in trails if t['inside'][i].sum() * STEP_M >= MIN_ON_SHEET[t['kind']] * min(1, scale / 10000)),
                     key=lambda t: (KINDS.index(t['kind']), -t['inside'][i].sum()))
         per_sheet.append(on[:2 * TRAILS_PER_PAGE[Ls[i]['PW'] > Ls[i]['PH']]])
     # pages per sheet: front, back, profile pages, padded to an even count so double-sided printing stays aligned
@@ -199,7 +202,7 @@ def render(lat, lon, osm, dem, out_pdf, scale=25000, paper='A4', orientation='la
             front, back, info = _sheet(L, lat, lon, osm, dem, title, canopy, when or dt.date.today(), fields, fences,
                                        mono, checkpoints, paper, lab, sheets, frames, ov, page_no=int(starts[i - 1]),
                                        trail_pages=tp[i - 1], total_pages=total, labels=labels, tracks=tracks,
-                                       magnorth=magnorth, steep=steep, has_card=has_card, trail_marks=_marks(per_sheet[i - 1], i - 1))
+                                       magnorth=magnorth, steep=steep, places=places, landmarks=landmarks, has_card=has_card, trail_marks=_marks(per_sheet[i - 1], i - 1))
             pdf.savefig(front); pdf.savefig(back)
             pngs.append(f'{base}.png' if len(sheets) == 1 else f'{base}_{lab}.png')
             front.savefig(pngs[-1], dpi=preview_dpi)
@@ -234,16 +237,18 @@ def _romer(A, x0, y0, scale):
     """Romer: a 1 km ruler at the sheet scale (0.5 km if 1 km would not fit). Put 0 on the grid line left of / below
     the point and read the hundreds and tens of metres: the last digits of an 8-figure grid reference."""
     km = 1.0 if 1e6 / scale <= 130 else 0.5
+    if scale > SMALL: km = 10 if scale <= 100000 else 20      # 1 km is 10 / 4 mm here: ruler in km instead
     mm = lambda m: m * 1000 / scale
-    minor = next(m for m in (10, 20, 50, 100) if mm(m) >= 0.8)
+    minor = next(m for m in (10, 20, 50, 100, 250, 500) if mm(m) >= 0.8)
+    major = 100 if km <= 1 else 1000
     for m in range(0, int(km * 1000) + 1, minor):
-        h = 3.2 if m % 100 == 0 else 2.2 if m % 50 == 0 else 1.3
-        A.plot([x0 + mm(m)] * 2, [y0, y0 + h], color='black', lw=0.4 if m % 100 else 0.6, solid_capstyle='butt')
-        if m % 100 == 0:
-            A.text(x0 + mm(m), y0 + 3.6, f'{m // 100}', fontsize=5, ha='center', va='bottom')
+        h = 3.2 if m % major == 0 else 2.2 if m % (major // 2) == 0 else 1.3
+        A.plot([x0 + mm(m)] * 2, [y0, y0 + h], color='black', lw=0.4 if m % major else 0.6, solid_capstyle='butt')
+        if m % major == 0:
+            A.text(x0 + mm(m), y0 + 3.6, f'{m // major}', fontsize=5, ha='center', va='bottom')
     A.plot([x0, x0 + mm(km * 1000)], [y0, y0], color='black', lw=0.6)
-    A.text(x0, y0 + 8.4, (f'ROMER 1 : {scale:,}'.replace(',', ' ') + f'  (each small tick = {minor} m, numbers = hundreds of m).  '
-                          '0 on the grid line, read the distance to your point: e.g. 7 + 1 small tick = ' + f'{700 + minor} m.  '
+    A.text(x0, y0 + 8.4, (f'ROMER 1 : {scale:,}'.replace(',', ' ') + f'  (each small tick = {minor} m, numbers = {'hundreds of m' if major == 100 else 'km'}).  '
+                          f'0 on the grid line, read the distance to your point: e.g. {(ex := int(km * 7) if major == 100 else 7)} + 1 small tick = {ex * major + minor} m.  '
                           'Valid only if printed at 100 %.'), fontsize=5.4, va='bottom', color='#333')
 
 
@@ -314,7 +319,7 @@ def _route_card(L, title, dem, checkpoints, gma, PAL):
 
 
 def _sheet(L, lat, lon, osm, dem, title, canopy, when, fields, fences, mono, checkpoints, paper, sheet_no, series,
-           frames, ov, page_no=1, trail_pages=0, total_pages=2, labels=(1,), tracks=(), magnorth=False, steep=False, has_card=False, trail_marks=()):
+           frames, ov, page_no=1, trail_pages=0, total_pages=2, labels=(1,), tracks=(), magnorth=False, steep=False, places=True, landmarks=True, has_card=False, trail_marks=()):
     n_sheets = len(series)
     PAL = MONO if mono else COLOR
     C_WOOD, C_SCRUB, C_BUILT, C_CONT, C_WATER = PAL['wood'], PAL['scrub'], PAL['built'], PAL['cont'], PAL['water']
@@ -322,7 +327,9 @@ def _sheet(L, lat, lon, osm, dem, title, canopy, when, fields, fences, mono, che
     PW, PH, MW, MH, scale = L['PW'], L['PH'], L['MW'], L['MH'], L['scale']
     K = scale / 25000                       # symbol offsets below were designed in metres at 1:25 000
     RES = max(4.0, scale / 2500)
-    CI = 10 if scale <= 30000 else 20
+    CI = 10 if scale <= 30000 else 20 if scale <= SMALL else 50 if scale <= 100000 else 100
+    GS = 10000 if scale > 100000 else 2000 if scale > SMALL else 1000   # grid square, m: 20 mm at 1:100k, 40 mm at 1:250k
+    steep = steep and scale <= SMALL            # hatching is noise at overview scales
     MX0, MY0 = (PW - MW) / 2, BAND
 
     def fwd(c):
@@ -349,7 +356,7 @@ def _sheet(L, lat, lon, osm, dem, title, canopy, when, fields, fences, mono, che
         lu, nat = p.get('landuse'), p.get('natural')
         if g['type'] in ('Polygon', 'MultiPolygon'):
             k = None
-            if 'building' in p and p['building'] not in ('roof', 'construction'): k = 'building'
+            if 'building' in p and p['building'] not in ('roof', 'construction'): k = 'building' if scale <= SMALL else None
             elif lu == 'forest' or nat == 'wood': k = 'forest'
             elif nat in ('scrub', 'heath'): k = 'scrub'
             elif lu in ('orchard', 'vineyard'): k = 'orchard'
@@ -372,7 +379,6 @@ def _sheet(L, lat, lon, osm, dem, title, canopy, when, fields, fences, mono, che
             if p.get('amenity') == 'place_of_worship':
                 points.append(('mosque' if p.get('religion') == 'muslim' else 'church', *centre(), latin(p.get('name', ''))))
             if p.get('amenity') == 'shelter': points.append(('shelter', *centre(), ''))
-            if p.get('amenity') == 'parking': hike.append(('parking', *centre()))
             if p.get('water') in ('lake', 'reservoir') and p.get('name'): points.append(('watername', *centre(), latin(p['name'])))
             continue
         if g['type'] == 'LineString':
@@ -388,6 +394,8 @@ def _sheet(L, lat, lon, osm, dem, title, canopy, when, fields, fences, mono, che
                 elif hw in ('secondary', 'secondary_link'): addl('r2', xy)
                 elif hw in ('tertiary', 'tertiary_link'): addl('r3', xy)
                 elif hw in ('unclassified', 'residential', 'living_street', 'road'): addl('r4', xy)
+                elif scale > SMALL and (hw in ('service', 'pedestrian') or scale > 100000):
+                    pass        # small scales: main roads only (plus residential/tracks/paths at 1:100k)
                 elif hw in ('service', 'pedestrian'): addl('svc', xy)
                 elif hw == 'track': addl('track', xy)
                 elif hw in ('path', 'bridleway', 'cycleway', 'steps') or (hw == 'footway' and p.get('footway') not in ('sidewalk', 'crossing')):
@@ -414,7 +422,6 @@ def _sheet(L, lat, lon, osm, dem, title, canopy, when, fields, fences, mono, che
         if p.get('tourism') == 'viewpoint' and not any(ch.isdigit() for ch in p.get('name', '')): hike.append(('view', e, n))
         if p.get('tourism') == 'information' and p.get('information') in ('board', 'map', 'guidepost'): hike.append(('info', e, n))
         if p.get('tourism') == 'picnic_site' or p.get('leisure') == 'picnic_table': hike.append(('picnic', e, n))
-        if p.get('amenity') == 'parking': hike.append(('parking', e, n))
         if p.get('barrier') in ('gate', 'lift_gate'): hike.append(('gate', e, n))
         if p.get('natural') == 'peak': points.append(('peak', e, n, nm, p.get('ele')))
         elif p.get('natural') == 'cave_entrance': points.append(('cave', e, n, nm))
@@ -422,7 +429,8 @@ def _sheet(L, lat, lon, osm, dem, title, canopy, when, fields, fences, mono, che
         elif (p.get('amenity') == 'drinking_water' or p.get('man_made') == 'water_tap'
               or p.get('drinking_water') == 'yes'): points.append(('water', e, n, ''))
         elif p.get('tourism') in ('alpine_hut', 'wilderness_hut'): points.append(('hut', e, n, nm))
-        elif p.get('man_made') in ('tower', 'mast', 'communications_tower'):
+        elif p.get('man_made') == 'survey_point': points.append(('trig', e, n, nm))
+        elif p.get('man_made') in ('tower', 'mast', 'communications_tower', 'water_tower', 'chimney', 'lighthouse'):
             points.append(('tower', e, n, 'obs. tower' if 'observation' in p.get('tower:type', '') else ''))
         elif p.get('historic') in ('ruins', 'archaeological_site', 'castle', 'fort'): points.append(('ruin', e, n, nm))
         elif p.get('amenity') == 'place_of_worship': points.append(('church', e, n, nm.replace('Manastir ', 'Man. ')))
@@ -466,16 +474,24 @@ def _sheet(L, lat, lon, osm, dem, title, canopy, when, fields, fences, mono, che
     fill(layers['forest'], C_WOOD, z=3)
     fill(layers['cemetery'], 'none', ec='#555', hatch='++', z=3)
 
-    ax.imshow(_shade(H, RES, PAL['shade']), origin='lower', extent=(ge[0] - RES / 2, ge[-1] + RES / 2, gn[0] - RES / 2, gn[-1] + RES / 2),
+    ax.imshow(_shade(H, RES, PAL['shade'] * (0.55 if scale > SMALL else 1)), origin='lower', extent=(ge[0] - RES / 2, ge[-1] + RES / 2, gn[0] - RES / 2, gn[-1] + RES / 2),
               zorder=4, interpolation='bilinear')
     fill(layers['water'], PAL['water_fill'], ec=C_WATER, lw=0.35, hatch=PAL['water_hatch'], z=5)
 
     lev = np.arange(math.floor(H.min() / CI) * CI, H.max() + CI, CI)
     idx = lev[lev % (5 * CI) == 0]
-    ax.contour(GE, GN, H, levels=[l for l in lev if l % (5 * CI)], colors=C_CONT, linewidths=0.27, zorder=6)
+    ax.contour(GE, GN, H, levels=[l for l in lev if l % (5 * CI)], colors=C_CONT, linewidths=0.27 if scale <= SMALL else 0.18, zorder=6)
     if len(idx):
-        ci = ax.contour(GE, GN, H, levels=idx, colors=C_CONT, linewidths=0.68, zorder=6)
-        for t in ax.clabel(ci, fmt='%d', fontsize=4.6, inline=True, inline_spacing=1.5, colors=C_CONT):
+        ci = ax.contour(GE, GN, H, levels=idx, colors=C_CONT, linewidths=0.68 if scale <= SMALL else 0.45, zorder=6)
+        pos = None
+        if scale <= FINE:     # label every 50 m line along its length (~60 mm apart), not once per line
+            pos = []
+            for segs in ci.allsegs:
+                for seg in segs:
+                    d = np.r_[0, np.cumsum(np.hypot(*np.diff(seg, axis=0).T))]
+                    for s in np.arange(30 * scale / 1000, d[-1] - 10 * scale / 1000, 60 * scale / 1000):
+                        pos.append(tuple(seg[np.searchsorted(d, s)]))
+        for t in ax.clabel(ci, fmt='%d', fontsize=4.6, inline=True, inline_spacing=1.5, colors=C_CONT, manual=pos or False):
             t.set_zorder(6.5)
     if steep:       # slopes over 30 deg: hard or no going straight up/down. 30 m DEM: short steps / cliffs are missed
         gy, gx = np.gradient(H, RES)
@@ -523,10 +539,15 @@ def _sheet(L, lat, lon, osm, dem, title, canopy, when, fields, fences, mono, che
             ticks_along(seg, 1.6 * scale / 1000, 0.3 * scale / 1000, True, color='black', lw=0.4, zorder=10.5)
 
     # ------------------------------------------------------------------ UTM grid
-    GX = list(range(int(math.ceil(E0 / 1000)) * 1000, int(E1) + 1, 1000))
-    GY = list(range(int(math.ceil(N0 / 1000)) * 1000, int(N1) + 1, 1000))
+    GX = list(range(int(math.ceil(E0 / GS)) * GS, int(E1) + 1, GS))
+    GY = list(range(int(math.ceil(N0 / GS)) * GS, int(N1) + 1, GS))
     for e in GX: ax.axvline(e, color='black', lw=0.45, zorder=12)
     for n in GY: ax.axhline(n, color='black', lw=0.45, zorder=12)
+    if scale <= FINE:    # 1 km = 200 mm: few or no km lines on the sheet, so add thin 100 m lines
+        for e in range(int(math.ceil(E0 / 100)) * 100, int(E1) + 1, 100):
+            if e % 1000: ax.axvline(e, color='#555', lw=0.2, zorder=11.9)
+        for n in range(int(math.ceil(N0 / 100)) * 100, int(N1) + 1, 100):
+            if n % 1000: ax.axhline(n, color='#555', lw=0.2, zorder=11.9)
     step = 80 * scale / 1000
     for e in GX:
         for n in np.arange(N0 + step / 2, N1, step):
@@ -552,11 +573,48 @@ def _sheet(L, lat, lon, osm, dem, title, canopy, when, fields, fences, mono, che
         ax.plot(e, n, 'o', ms=1.4, color='black', zorder=13)
         ax.text(e + 35 * K, n + 15 * K, f'{h:.0f}', fontsize=5.0, zorder=13, path_effects=HALO_S)
 
+    # landmarks for compass bearings (resection): things seen from afar. Score = how far the spot rises above the
+    # land within 2 km (DEM); masts / towers / crosses / trig points stand out even lower down. Best 12, >= 15 mm apart.
+    marks = []
+    if landmarks:
+        top = maximum_filter(H, size=2 * max(1, int(300 / RES)) + 1)
+        low = minimum_filter(H, size=2 * max(1, int(2000 / RES)) + 1)
+        BONUS = {'trig': 150, 'mast': 100, 'tower': 100, 'cross': 100, 'peak': 0, 'church': 0}
+        cand = []
+        for p in points:
+            if p[0] not in BONUS or not inframe(p[1], p[2], 3 * scale / 1000): continue
+            r = min(max(int(round((p[2] - gn[0]) / RES)), 0), H.shape[0] - 1); c = min(max(int(round((p[1] - ge[0]) / RES)), 0), H.shape[1] - 1)
+            rise, hilltop = H[r, c] - low[r, c], H[r, c] >= top[r, c] - 15
+            if p[0] in ('peak', 'church') and not hilltop: continue        # a summit / hilltop church, not one in a valley
+            score = rise + BONUS[p[0]]
+            if score >= 150: cand.append((score, p[1], p[2]))
+        for score, e, n in sorted(cand, reverse=True):
+            if len(marks) < 12 and all(math.hypot(e - a, n - b) > 15 * scale / 1000 for a, b in marks):
+                marks.append((e, n))
+        for e, n in marks:
+            ax.add_patch(Circle((e, n), 2.6 * scale / 1000, fc=PAL['mark'], alpha=0 if mono else 0.16, ec='none', zorder=13.3))
+            ax.add_patch(Circle((e, n), 2.6 * scale / 1000, fc='none', ec=PAL['mark'], lw=0.9, ls=(0, (2, 1.2)) if mono else '-', zorder=13.4))
+
     # ------------------------------------------------------------------ symbols
+    labelled = []
+
     def tx(e, n, s, **kw):
         kw.setdefault('fontsize', 4.9); kw.setdefault('path_effects', HALO_S); kw.setdefault('zorder', 15)
-        if s and inframe(e, n, 20 * K): ax.text(e, n, s, **kw)
+        if not s or not inframe(e, n, 20 * K): return
+        if scale > SMALL:      # busy overview sheet: no label within 5 mm of one already placed
+            if any(math.hypot(e - a, n - b) < 5 * scale / 1000 for a, b in labelled): return
+            labelled.append((e, n))
+        ax.text(e, n, s, **kw)
     used = []
+
+    RANK = ('city', 'town', 'village', 'suburb', 'hamlet', 'neighbourhood', 'quarter', 'locality')
+    # places=False: no town / village / district names; peaks, water, trail names and other points stay
+    place_pts = [p for p in points if places and p[0] == 'place' and (scale <= SMALL or p[4] in ('city', 'town', 'village'))]
+    for _, e, n, nm, kind in sorted(place_pts, key=lambda p: RANK.index(p[4]) if p[4] in RANK else 99):
+        big = kind in ('city', 'town', 'village', 'suburb')
+        fs = 5.6 if not big else 7.0 if scale <= SMALL or kind in ('village', 'suburb') else 8.0 if kind == 'town' else 9.0
+        tx(e, n + 60 * K, nm.upper() if big else nm, fontsize=fs, ha='center', va='bottom',
+           fontweight='bold' if big else 'normal', style='normal' if big else 'italic', path_effects=HALO, zorder=16)
 
     def sym(kind, e, n, label='', extra=None):
         kw = dict(zorder=14)
@@ -571,6 +629,8 @@ def _sheet(L, lat, lon, osm, dem, title, canopy, when, fields, fences, mono, che
         elif kind == 'hut':
             ax.plot(e, n, 's', ms=3.0, mfc='white', mec='black', mew=0.7, **kw); ax.plot(e, n + 22 * K, '^', ms=2.2, mfc='black', mec='none', **kw)
             tx(e + 90 * K, n - 120 * K, label)
+        elif kind == 'trig':      # survey / triangulation point
+            ax.plot(e, n, '^', ms=3.6, mfc='white', mec='black', mew=0.7, **kw); ax.plot(e, n, 'o', ms=0.8, color='black', **kw)
         elif kind == 'tower':
             ax.plot(e, n, 'o', ms=2.8, mfc='white', mec='black', mew=0.7, **kw); ax.plot(e, n, 'o', ms=0.9, color='black', **kw)
             if not any(math.hypot(e - a, n - b) < 200 * K for a, b in peaks): tx(e + 45 * K, n + 25 * K, label)
@@ -610,16 +670,7 @@ def _sheet(L, lat, lon, osm, dem, title, canopy, when, fields, fences, mono, che
                 ax.plot(e, n, 's', ms=2.6, mfc=PAL['info'], mec='black', mew=0.5, zorder=14)
                 ax.text(e, n, 'i', fontsize=3.6, ha='center', va='center', fontweight='bold', zorder=14.5)
             elif k == 'picnic': ax.plot(e, n, marker='$\\pi$', ms=3.6, color=PAL['picnic'], zorder=14)
-            elif k == 'parking':
-                ax.text(e, n, 'P', fontsize=5.4, fontweight='bold', color='white', ha='center', va='center', zorder=14,
-                        bbox=dict(boxstyle='square,pad=0.15', fc=PAL['park'], ec='none'))
             elif k == 'gate': ax.plot(e, n, marker='|', ms=3.5, mew=1.2, color='black', zorder=14)
-    for p in points:
-        if p[0] == 'place':
-            _, e, n, nm, kind = p
-            big = kind in ('city', 'town', 'village', 'suburb')
-            tx(e, n + 60 * K, nm.upper() if big else nm, fontsize=7.0 if big else 5.6, ha='center', va='bottom',
-               fontweight='bold' if big else 'normal', style='normal' if big else 'italic', path_effects=HALO, zorder=16)
     done = set()
     for p in points:
         if p[0] == 'watername' and p[3] not in done and inframe(p[1], p[2], 300 * K):
@@ -648,7 +699,7 @@ def _sheet(L, lat, lon, osm, dem, title, canopy, when, fields, fences, mono, che
             _dot(ax, e, n, key, PAL, 4, no, dx=1.2 * scale / 1000, dy=0.6 * scale / 1000, zorder=17.5)
     ax.add_patch(Rectangle((E0, N0), E1 - E0, N1 - N0, fill=False, lw=1.0, ec='black', zorder=20, clip_on=False))
 
-    tick_min = 0.5 if scale <= 15000 else 1.0 if scale <= 30000 else 2.0
+    tick_min = 0.5 if scale <= 15000 else 1.0 if scale <= 30000 else 2.0 if scale <= 100000 else 5.0
 
     def dms(v, h):
         d = int(abs(v)); m = (abs(v) - d) * 60
@@ -668,9 +719,9 @@ def _sheet(L, lat, lon, osm, dem, title, canopy, when, fields, fences, mono, che
         ax.text(E0 + 30 * K * 2.5, ns[i], dms(m / 60, 'N' if m >= 0 else 'S'), fontsize=4.3, ha='left', va='center', color=PAL['latlon'], path_effects=HALO_S, zorder=17)
 
     # map text: smaller overall, and smaller still at smaller scales where the sheet is busier; 4 pt floor for the field
-    TS = min(0.95, max(0.7, 0.9 - (scale - 10000) / 150000))
+    TS = min(0.95, max(0.7, 0.9 - (scale - 10000) / 150000)) if scale <= SMALL else 0.65 if scale <= 100000 else 0.6
     for t in ax.texts:
-        t.set_fontsize(max(4.0, t.get_fontsize() * TS)); t.set_clip_on(True)     # labels near the edge stay inside the frame
+        t.set_fontsize(max(4.0 if scale <= SMALL else 3.6, t.get_fontsize() * TS)); t.set_clip_on(True)     # labels near the edge stay inside the frame
 
     # ------------------------------------------------------------------ front: margin info
     def emm(e): return MX0 + (e - E0) / scale * 1000
@@ -683,20 +734,26 @@ def _sheet(L, lat, lon, osm, dem, title, canopy, when, fields, fences, mono, che
         s = f'{n:07d}'; lbl = '$^{' + s[:2] + '}$' + s[2:4]
         P.text(MX0 - 1.2, nmm(n), lbl, fontsize=6.5, ha='right', va='center', fontweight='bold')
         P.text(MX0 + MW + 1.2, nmm(n), lbl, fontsize=6.5, ha='left', va='center', fontweight='bold')
+    if GS > 1000:          # overview: ticks between the grid lines (1 km at 1:100k, 2 km at 1:250k) for the romer
+        tk = 1000 if GS == 2000 else 2000
+        for e in range(int(math.ceil(E0 / tk)) * tk, int(E1) + 1, tk):
+            if e % GS: [P.plot([emm(e)] * 2, [y0, y0 + d], color='black', lw=0.4) for y0, d in ((MY0, -1.6), (MY0 + MH, 1.6))]
+        for n in range(int(math.ceil(N0 / tk)) * tk, int(N1) + 1, tk):
+            if n % GS: [P.plot([x0, x0 + d], [nmm(n)] * 2, color='black', lw=0.4) for x0, d in ((MX0, -1.6), (MX0 + MW, 1.6))]
     if scale <= 30000:     # 100 m ticks around the frame
         for e in range(int(math.ceil(E0 / 100)) * 100, int(E1) + 1, 100):
             if e % 1000 == 0: continue
             t = 1.0 if e % 500 else 1.6
             for y0, d in ((MY0, -t), (MY0 + MH, t)): P.plot([emm(e)] * 2, [y0, y0 + d], color='black', lw=0.4)
-            if e % 500 == 0 and scale <= 15000:
-                for y0, va in ((MY0 - 1.8, 'top'), (MY0 + MH + 1.8, 'bottom')): P.text(emm(e), y0, '5', fontsize=4.2, ha='center', va=va, color='#444')
+            if (e % 500 == 0 and scale <= 15000) or scale <= FINE:
+                for y0, va in ((MY0 - 1.8, 'top'), (MY0 + MH + 1.8, 'bottom')): P.text(emm(e), y0, str(e // 100 % 10), fontsize=4.2, ha='center', va=va, color='#444')
         for n in range(int(math.ceil(N0 / 100)) * 100, int(N1) + 1, 100):
             if n % 1000 == 0: continue
             t = 1.0 if n % 500 else 1.6
             for x0, d in ((MX0, -t), (MX0 + MW, t)): P.plot([x0, x0 + d], [nmm(n)] * 2, color='black', lw=0.4)
-            if n % 500 == 0 and scale <= 15000:
-                P.text(MX0 - 2.2, nmm(n), '5', fontsize=4.2, ha='right', va='center', color='#444')
-                P.text(MX0 + MW + 2.2, nmm(n), '5', fontsize=4.2, ha='left', va='center', color='#444')
+            if (n % 500 == 0 and scale <= 15000) or scale <= FINE:
+                P.text(MX0 - 2.2, nmm(n), str(n // 100 % 10), fontsize=4.2, ha='right', va='center', color='#444')
+                P.text(MX0 + MW + 2.2, nmm(n), str(n // 100 % 10), fontsize=4.2, ha='left', va='center', color='#444')
 
     clat, clon = G.inv.transform((E0 + E1) / 2, (N0 + N1) / 2)[::-1]
     dec, dchg, year = declination(clat, clon, when=when)
@@ -745,7 +802,7 @@ def _sheet(L, lat, lon, osm, dem, title, canopy, when, fields, fences, mono, che
            f'sheet centre {clat:.5f}° N {clon:.5f}° E  ·  OSM data {osm.timestamp}  ·  made {when:%Y-%m-%d}',
            fontsize=6.2, va='top', color='#333')
 
-    LX, LY, STEP, PER_COL, CW = X0, PH - 36, 3.7, 17, 46
+    LX, LY, STEP, PER_COL, CW = X0, PH - 36, 3.5, 18, 46     # 18 x 3.5 mm: same height as 17 x 3.7
     B.text(LX, LY + 4, 'LEGEND', fontsize=7.5, fontweight='bold', va='center')
     st = {'c': 0, 'r': 0}
 
@@ -834,11 +891,13 @@ def _sheet(L, lat, lon, osm, dem, title, canopy, when, fields, fences, mono, che
         B.plot(x + 6, y, marker='$\\pi$', ms=3.6, color=PAL['picnic'], ls='none')
     row(info, 'Info board / picnic site')
 
-    def park(x, y):
-        B.text(x + 2, y, 'P', fontsize=5.4, fontweight='bold', color='white', ha='center', va='center', bbox=dict(boxstyle='square,pad=0.15', fc=PAL['park'], ec='none'))
-        B.plot(x + 6, y, marker='|', ms=3.5, mew=1.2, color='black', ls='none')
-    row(park, 'Parking / gate')
-    row(D(lambda x, y: (B.plot([x, x + 8], [y, y], color='black', lw=0.45), B.plot([x + 4, x + 4], [y - 1.3, y + 1.3], color='black', lw=0.45))), '1 km UTM grid line')
+    row(D(lambda x, y: (B.plot(x + 2, y, marker='|', ms=3.5, mew=1.2, color='black', ls='none'),
+                        B.plot(x + 6, y, '^', ms=3.6, mfc='white', mec='black', mew=0.7), B.plot(x + 6, y, 'o', ms=0.8, color='black'))), 'Gate / trig point')
+    if marks:
+        row(D(lambda x, y: (B.add_patch(Circle((x + 4, y), 1.8, fc=PAL['mark'], alpha=0 if mono else 0.16, ec='none')),
+                            B.add_patch(Circle((x + 4, y), 1.8, fc='none', ec=PAL['mark'], lw=0.9, ls=(0, (2, 1.2)) if mono else '-')))),
+            'Landmark: take bearings (resection)')
+    row(D(lambda x, y: (B.plot([x, x + 8], [y, y], color='black', lw=0.45), B.plot([x + 4, x + 4], [y - 1.3, y + 1.3], color='black', lw=0.45))), f'{GS // 1000} km UTM grid line' if scale > FINE else '1 km grid line (thin: 100 m)')
     if checkpoints:
         row(D(lambda x, y: (B.plot(x + 4, y, 'o', ms=9, mfc='none', mec=PAL['cp'], mew=0.8), B.plot(x + 4, y, 'o', ms=1, color=PAL['cp']))), 'Checkpoint (numbered)')
     if tracks:
@@ -846,7 +905,7 @@ def _sheet(L, lat, lon, osm, dem, title, canopy, when, fields, fences, mono, che
                                   ls=(0, (3, 1.5)) if mono else '-', solid_capstyle='butt')), 'Your GPS track')
     if trail_marks:
         row(D(lambda x, y: (_dot(B, x + 2, y, 'start', PAL, 4), _dot(B, x + 6, y, 'end', PAL, 4))),
-            'Trail start / end (no. = profile)')
+            'Trail start / end (P1 = profile P1)')
     if magnorth:
         row(D(lambda x, y: B.plot([x + 3, x + 5], [y - 1.3, y + 1.3], color=PAL['latlon'], lw=0.5)), 'Magnetic-north line')
     if steep:
@@ -854,9 +913,10 @@ def _sheet(L, lat, lon, osm, dem, title, canopy, when, fields, fences, mono, che
                                                   hatchcolor=PAL['steep']))), 'Slope over 30°')
     assert st['c'] * PER_COL + st['r'] <= 2 * PER_COL, 'legend would run into the north diagram'
     notes_y = LY - PER_COL * STEP - 2
-    B.text(LX, notes_y, (('Edge ticks every 100 m.  ' if scale <= 30000 else '')
+    sq_chk = f'100 m grid square = {1e5 / scale:g} mm' if scale <= FINE else f'{GS // 1000} km grid square = {GS * 1000 / scale:g} mm'
+    B.text(LX, notes_y, (('Thin grid lines and edge digits every 100 m.  ' if scale <= FINE else 'Edge ticks every 100 m.  ' if scale <= 30000 else '')
                          + f"{'Grey' if mono else 'Blue'} ticks: every {tick_min:g}' of latitude / longitude.  "
-                         + f'\n1 cm = {fmt(scale / 100)}, 1 mm = {fmt(scale / 1000)}, 1 km grid square = {1e6 / scale:g} mm.'
+                         + f'\n1 cm = {fmt(scale / 100)}, 1 mm = {fmt(scale / 1000)}, {sq_chk}.'
                          + ('  Magnetic-north lines every 30 mm.' if magnorth else '')),
            fontsize=5.8, va='top', color='#333', linespacing=1.4)
 
@@ -900,20 +960,32 @@ def _sheet(L, lat, lon, osm, dem, title, canopy, when, fields, fences, mono, che
     mg = mgrs(la_x, lo_x, 5); gz, sq, e5, n5 = mg[:3], mg[3:5], mg[5:10], mg[10:15]
     GY0 = notes_y - 13
     B.text(LX, GY0 + 4, 'GRID REFERENCE', fontsize=7.5, fontweight='bold', va='center')
-    B.text(LX, GY0, (f"Read RIGHT, then UP.  Ruler: 1 mm = {fmt(scale / 1000)}.\n"
+    other = [f"1:{r // 1000}k {'÷' if r > scale else '×'} {max(r, scale) / min(r, scale):g}"
+             for r in (10000, 25000, 50000) if r != scale]          # e.g. no 1:5 000 ruler: read the 1:10k one, halve it
+    B.text(LX, GY0, (f"Read RIGHT, then UP.  Ruler: 1 mm = {fmt(scale / 1000)}.  "
+                     f"Ruler of another scale, take its reading: {', '.join(other)}.\n"
                      f"Example: {exn}\n"
-                     f"  1. Vertical grid line left of it: {e5[:2]}.  Measure right: {int(e5[2:4]) * 10} m "
-                     f"= {int(e5[2:4]) * 10 / (scale / 1000):g} mm  →  {e5[:4]}\n"
-                     f"  2. Horizontal line below it: {n5[:2]}.  Measure up: {int(n5[2:4]) * 10} m "
-                     f"= {int(n5[2:4]) * 10 / (scale / 1000):g} mm  →  {n5[:4]}\n"
-                     f"  8-figure (10 m): {sq} {e5[:4]} {n5[:4]}     full MGRS (1 m): {gz} {sq} {e5} {n5}"),
+                     + (f"  1. Thin line left of it: {e5[:3]} (km {e5[:2]}, edge digit {e5[2]}).  Measure right: {int(e5[3]) * 10} m "
+                        f"= {int(e5[3]) * 10 / (scale / 1000):g} mm  →  {e5[:4]}\n"
+                        f"  2. Thin line below it: {n5[:3]} (km {n5[:2]}, edge digit {n5[2]}).  Measure up: {int(n5[3]) * 10} m "
+                        f"= {int(n5[3]) * 10 / (scale / 1000):g} mm  →  {n5[:4]}\n" if scale <= FINE else
+                        f"  1. Vertical grid line left of it: {int(e5) // GS * GS // 1000:02d}.  Measure right: {(de := (int(e5) % GS) // 100 * 100)} m "
+                        f"= {de / (scale / 1000):g} mm  →  {e5[:3]}\n"
+                        f"  2. Horizontal line below it: {int(n5) // GS * GS // 1000:02d}.  Measure up: {(dn := (int(n5) % GS) // 100 * 100)} m "
+                        f"= {dn / (scale / 1000):g} mm  →  {n5[:3]}\n" if GS > 1000 else
+                        f"  1. Vertical grid line left of it: {e5[:2]}.  Measure right: {int(e5[2:4]) * 10} m "
+                        f"= {int(e5[2:4]) * 10 / (scale / 1000):g} mm  →  {e5[:4]}\n"
+                        f"  2. Horizontal line below it: {n5[:2]}.  Measure up: {int(n5[2:4]) * 10} m "
+                        f"= {int(n5[2:4]) * 10 / (scale / 1000):g} mm  →  {n5[:4]}\n")
+                     + (f"  6-figure (100 m): {sq} {e5[:3]} {n5[:3]}" if GS > 1000 else f"  8-figure (10 m): {sq} {e5[:4]} {n5[:4]}")
+                     + f"     full MGRS (1 m): {gz} {sq} {e5} {n5}"),
            fontsize=5.8, va='top', linespacing=1.45)
 
     PY0 = GY0 - 30
     land = PW > PH
     B.text(LX, PY0 + 4, 'PRINTING', fontsize=7.5, fontweight='bold', va='center')
     B.text(LX, PY0, (f"Paper: {paper} {'landscape' if land else 'portrait'}, double-sided, flip on {'short' if land else 'long'} edge.\n"
-                     f"Scale: 100 % / actual size, no 'fit to page'.  Check: 1 km grid square = {1e6 / scale:g} mm on the front.\n"
+                     f"Scale: 100 % / actual size, no 'fit to page'.  Check: {sq_chk} on the front.\n"
                      f"This PDF: {n_sheets} sheet{'s' if n_sheets > 1 else ''}, {total_pages} pages"
                      + (f"; last page = route card (one side)" if has_card else '') + ".  "
                      f"This sheet: page {page_no} (front), {page_no + 1} (back)"

@@ -1,0 +1,15 @@
+# Pi: installed as a user service (no sudo): ~/.config/systemd/user/landnav.service (this file minus User=, WantedBy=default.target), linger on
+[Unit]
+Description=LandNav map maker web
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=pivpn
+WorkingDirectory=/home/pivpn/LandNav
+Environment=LANDNAV_HOST=0.0.0.0 LANDNAV_PORT=8000 MPLBACKEND=Agg
+ExecStart=/home/pivpn/LandNav/.venv/bin/python app.py
+Restart=always
+
+[Install]
+WantedBy=multi-user.target

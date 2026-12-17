@@ -68,7 +68,7 @@ def test_hike_time_and_grades():
 
 
 def test_neighbour_sheets_line_up():
-    for scale, orient in ((10000, 'portrait'), (25000, 'landscape')):
+    for scale, orient in ((5000, 'landscape'), (10000, 'portrait'), (25000, 'landscape')):
         a = layout(LAT, LON, scale, 'A4', orient)
         ov = scale / 100                                            # 1 cm of paper
         east, south = layout(LAT, LON, scale, 'A4', orient, 1, 0), layout(LAT, LON, scale, 'A4', orient, 0, -1)
@@ -86,6 +86,7 @@ def test_render_series():
     cases = [  # scale, orientation, mono, sheets
         (10000, 'portrait', False, [(0, 0), (1, 0), (0, -1), (1, -1)]),
         (25000, 'landscape', True, [(0, 0), (0, 1)]),
+        (5000, 'landscape', True, [(0, 0), (1, 0)]),
     ]
     for scale, orient, mono, sheets in cases:
         pdf = os.path.join(out, f'{scale}{orient}.pdf')
@@ -107,6 +108,31 @@ def test_render_series():
                 assert np.abs(np.diff(rgb, axis=2)).max() <= 2, f'colour left in B&W: {png}'
         print(f'  1:{scale} {orient} {"B&W" if mono else "colour"} x{len(sheets)}: ok  ({out})')
 
+
+
+def test_search():
+    if not HAVE_DATA:
+        print('  skipped: no data'); return
+    from mapmaker.data import OsmDB
+    osm = OsmDB(os.path.join(ROOT, 'data', 'osm.sqlite'))
+    for q in ('kitka', 'Китка', 'KITKA'):                  # Latin, Cyrillic, any case
+        h = osm.search(q)[0]
+        assert h['latin'] == 'Kitka' and h['kind'] == 'peak', h
+    assert osm.search('orasec')[0]['latin'] == 'Orašec'     # accents ignored
+    assert osm.search('x') == []
+
+def test_render_small_scale():
+    """1:250k overview: renders, 10 km grid, no trail pages (trail info is for the hiking scales)."""
+    if not HAVE_DATA:
+        print('  skipped: no data'); return
+    from mapmaker.data import Dem, OsmDB
+    osm, dem = OsmDB(os.path.join(ROOT, 'data', 'osm.sqlite')), Dem(os.path.join(ROOT, 'data', 'dem'))
+    pdf = os.path.join(tempfile.mkdtemp(), 'small.pdf')
+    info = render(LAT, LON, osm, dem, pdf, scale=250000, title='Skopje overview', tracks=[read_track(GPX, 'a.gpx')])
+    assert info['pages'] == 2 and not info['trails_png'], info['pages']
+    for png in info['pngs'] + [info['back_png']]:
+        assert min(edge_mm(png)) >= 6, (png, edge_mm(png))
+    print('  1:250000 landscape x1: ok')
 
 if __name__ == '__main__':
     for name, fn in list(globals().items()):

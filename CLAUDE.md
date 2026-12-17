@@ -15,8 +15,10 @@ Makes printable military-style land-nav / hiking maps (vector PDF, A4/A3) from r
 ## Layout
 - `mapmaker/render.py`: `layout()` computes the sheet frame (UTM, centred on lat/lon). `render()` draws the whole sheet (matplotlib → PDF + PNG).
   Symbol offsets are written in metres at 1:25 000 and scaled by `K = scale/25000`. Paper margins: `SIDE, BAND, TOP`.
-  Contour interval is 10 m up to 1:30 000, otherwise 20 m. Each sheet is 2 PDF pages: front = map + one info row
-  (short name, scale bar, GMA); back = full name, legend, north diagram, grid-ref how-to, credits. Front ink must stay
+  Contour interval is 10 m up to 1:30 000, otherwise 20 m. At 1:7 500 and larger (`FINE`, i.e. the 1:5 000 option)
+  the sheet covers only ~1.4 km, so thin 100 m grid lines + edge digits are added, each 50 m index contour is labelled every
+  ~60 mm along its length, the grid-ref example and print check use 100 m squares (20 mm), and trail minimum lengths shrink with the scale. Frame size is rounded DOWN to 10 m. Each sheet is 2 PDF pages: front = map + one info row
+  (short name, scale bar, GMA); back = full name, legend, north diagram, grid-ref how-to (with a line to convert 1:10k/25k/50k ruler readings), credits. Front ink must stay
   >= 6 mm from the paper edge (else print dialogs "fit to page" and the scale breaks). `render(sheets=[(col,row)...])`
   makes a series in one PDF; neighbours overlap 1 cm; front shows a small sheet-layout diagram, back an overview map
   of all sheets (current one highlighted) and printing notes. Options: fields, fences, mono (B&W palette), checkpoints,
@@ -27,15 +29,26 @@ Makes printable military-style land-nav / hiking maps (vector PDF, A4/A3) from r
   paths >= 500 m on the sheet), filled by gradient band (GRADE_BANDS, own hiking bands, not a standard);
   line solid on this sheet, dotted on sheet N, dashed off map; each off-sheet stretch has boundary lines + a labelled
   <-> span. Profiles numbered per sheet; red dot = where the trail enters this sheet (or starts), violet = leaves
-  (or ends), both numbered on the map front and marked on the profile (`_marks`, `_dot`; overlap strips count). Strip below: OSM sac_scale (SAC T1-T6),
+  (or ends), both labelled P1, P2… on the map front (P, not T: SAC grades are T1-T6; plain numbers = checkpoints) and marked on the profile (`_marks`, `_dot`; overlap strips count). Strip below: OSM sac_scale (SAC T1-T6),
   faint trail, steps (nearest tagged way within 15 m). Times: DIN 33466 (`hike_time`), also on route-card legs. Padded with a blank page
   to an even count so duplex printing stays aligned (`_trail_data` once per series, `_trail_page` per page).
+- Small scales (`scale > SMALL` = 50 000, i.e. 1:100 000 and 1:250 000): overview maps. No trail pages / P dots, no
+  buildings or service roads (1:250k: also no minor roads, tracks, paths), contours 50 m / 100 m, 10 km grid at 1:250k
+  (grid-ref how-to gives a 6-figure ref), romer in km, 5' lat/long ticks at 1:250k.
 - `mapmaker/trails.py`: trail pages (`_trail_data`, `_trail_page`, `_marks`, `_dot`), DIN 33466 `hike_time`, gradient
-  bands, SAC map. Profile only if on the sheet: your track any length, marked route >= 200 m, named path >= 1 km.
+  bands, SAC map. Profile only if on the sheet: your track any length, marked route >= 200 m, named path >= 1 km (both × scale/10 000 below 1:10 000).
 - `mapmaker/data.py`: OSM import/query and DEM tile download/merge/sampling.
 - `mapmaker/tracks.py`: read GPX / FIT (also .gz, .zip from Garmin Connect / Strava exports). Tracks live only in
   the browser and the render request; never stored on disk (personal location data).
 - `mapmaker/geo.py`: projections, MGRS, declination, Macedonian Cyrillic→Latin transliteration.
+- Search: `OsmDB.search()` (data.py) = in-memory index of named peaks/huts/places/trails/routes/water, Latin or Cyrillic,
+  accents ignored, built at app start in a thread; `GET /api/search?q=`; box at top of the UI centres the sheet on a hit.
+- `unnamed` option (UI tick box, `--unnamed`): trail pages also for unnamed paths/tracks, one per >= 1 km stretch between junctions (Kitka has no named/marked trails in OSM).
+- 1:100k: 2 km grid (20 mm) + 1 km edge ticks, lighter hillshade/contours, no steep hatching above 1:50k.
+- Landmarks (`landmarks`, default on, `--no-landmarks`): purple ring (mono: dashed black) on far-visible points for
+  resection: summits / hilltop churches that are local tops, masts, towers, crosses, trig points (`man_made=survey_point`,
+  new 'trig' symbol). Score = DEM rise over the land within 2 km (+ bonus for masts etc.), best 12, >= 15 mm apart.
+- Place names on/off: `places` option (UI tick box, `--no-places`).
 - `app.py`: FastAPI. `GET /api/footprint`, `POST /api/render`, serves `static/index.html` (Leaflet: click to place the sheet, red rectangle = exact footprint).
 - `cli.py`: command-line render.
 - `examples/`: Vodno sheets made in the chat (1:10 000 ×3 portrait, 1:25 000 ×2 landscape: Matka–Kale and Krstovar–Sredno Vodno).
@@ -43,7 +56,7 @@ Makes printable military-style land-nav / hiking maps (vector PDF, A4/A3) from r
 ## Decisions made so far
 - 1:25 000 is the standard. 1:10 000 portrait is for the Vodno hikes (sheets West / Centre / East with 60 m overlap).
 - Sheets have 100 m edge ticks, blue lat/long ticks, grid numbers repeated inside the frame, and marked hiking routes in red.
-- Print at 100 % / actual size. Check that a 1 km square is 100 mm at 1:10k and 40 mm at 1:25k.
+- Print at 100 % / actual size. Check that a 1 km square is 100 mm at 1:10k and 40 mm at 1:25k; at 1:5k a 100 m square is 20 mm.
 - Checked against OSM summit heights: the DEM gives Krstovar 1062 vs 1066, Abedište 1040 vs 1044, Orašec 927 vs 941.
 
 ## Status / next steps
@@ -51,6 +64,11 @@ Makes printable military-style land-nav / hiking maps (vector PDF, A4/A3) from r
 - Still untested: a double-sided paper print (1 km square = 100 mm at 1:10k, front/back alignment, dot and romer
   sizes) and a real Garmin Connect "Export Original" .zip / FIT file.
 - Skipped: 5 m contours at 1:10k (30 m DEM can't support them).
+
+## Raspberry Pi (pivpn, Tailscale 100.93.124.48)
+Copy in `~pivpn/LandNav` (own .venv, binary wheels, no osmium/pbf: data copied from the PC). `landnav.service`
+runs it on 0.0.0.0:8000 (`LANDNAV_HOST` / `LANDNAV_PORT` env; default 127.0.0.1 + opens the browser = local app).
+`./deploy.sh` = rsync + `systemctl --user restart landnav` (user unit + linger, no sudo). Pi 3B is slow: 1:25k ~70 s, 1:250k ~3.5 min, ~510 MB RAM.
 
 ## Run
 ```bash

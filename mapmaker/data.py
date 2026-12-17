@@ -7,6 +7,8 @@ import urllib.request
 
 import numpy as np
 
+from .geo import latin
+
 KEYS = ('highway', 'building', 'landuse', 'natural', 'waterway', 'water', 'leisure', 'amenity', 'aerialway', 'power',
         'man_made', 'historic', 'tourism', 'place', 'railway', 'barrier', 'information')
 # point features worth keeping (everything else with only shop/addr tags is dropped)
@@ -148,12 +150,85 @@ class OsmDB:
         self.con = sqlite3.connect(path, check_same_thread=False)
         row = self.con.execute("SELECT v FROM meta WHERE k='timestamp'").fetchone()
         self.timestamp = (row[0] if row else '')[:10]
+        self._names = None          # search index, built on the first search (~35k named features)
 
     def query(self, w, s, e, n):
         rows = self.con.execute(
             'SELECT f.props, f.geom FROM idx JOIN feat f ON f.id = idx.id '
             'WHERE idx.maxx >= ? AND idx.minx <= ? AND idx.maxy >= ? AND idx.miny <= ?', (w, e, s, n))
         return [{'type': 'Feature', 'properties': json.loads(p), 'geometry': json.loads(g)} for p, g in rows]
+
+    def search(self, q, limit=25):
+        """Named places, peaks, huts, springs, water, trails and hiking routes. Latin or Cyrillic; case and accents
+        ignored. Each hit: name, kind, lat, lon, bbox [w, s, e, n]."""
+        if self._names is None:
+            self._names = _name_index(self.con)
+        k = _fold(q).strip()
+        if len(k) < 2:
+            return []
+        hits = [h for h in self._names if k in h['key']]
+        hits.sort(key=lambda h: (h['key'].split('|')[0] != k, not h['key'].startswith(k), KIND_ORDER.get(h['kind'], 9), h['name']))
+        towns = [h for h in self._names if h['kind'] in ('city', 'town', 'village')]
+        out = []
+        for h in hits[:limit]:
+            d2 = lambda t: (t['lat'] - h['lat']) ** 2 + ((t['lon'] - h['lon']) * 0.75) ** 2
+            near = min((t for t in towns if t is not h), key=d2, default=None)
+            out.append(dict({x: h[x] for x in ('name', 'kind', 'lat', 'lon', 'bbox', 'ele')}, latin=latin(h['name']),
+                            near=near and latin(near['name']), near_km=near and round(math.sqrt(d2(near)) * 111, 1)))
+        return out
+
+
+KIND_ORDER = {'peak': 0, 'alpine hut': 1, 'hiking route': 2, 'city': 3, 'town': 3, 'village': 4, 'trail': 5}
+TRAIL_HW = ('path', 'footway', 'track', 'bridleway', 'steps', 'cycleway')
+
+
+def _fold(s):
+    import unicodedata
+    return ''.join(c for c in unicodedata.normalize('NFKD', latin(s or '').lower()) if not unicodedata.combining(c))
+
+
+def _name_index(con):
+    """One entry per name + kind; pieces of the same trail / river / route are merged into one bbox."""
+    out = {}
+
+    def add(name, kind, coords, en='', ele=None):
+        xs, ys = [c[0] for c in coords], [c[1] for c in coords]
+        h = out.get((name, kind))
+        if h and (min(xs) > h['bbox'][2] + 0.05 or max(xs) < h['bbox'][0] - 0.05):    # same name far away: another one
+            h = out.get((name, kind, round(xs[0], 1), round(ys[0], 1)))
+            key = (name, kind, round(xs[0], 1), round(ys[0], 1))
+        else:
+            key = (name, kind)
+        if not h:
+            out[key] = dict(name=name, kind=kind, key=_fold(name) + '|' + _fold(en), bbox=[min(xs), min(ys), max(xs), max(ys)], ele=ele)
+        else:
+            b = h['bbox']; h['bbox'] = [min(b[0], min(xs)), min(b[1], min(ys)), max(b[2], max(xs)), max(b[3], max(ys))]
+
+    for p, g in con.execute("SELECT props, geom FROM feat WHERE props LIKE '%name%' OR props LIKE '%_routes%'"):
+        p, g = json.loads(p), json.loads(g)
+        c = g['coordinates']
+        while isinstance(c[0][0] if isinstance(c[0], list) else None, list):
+            c = c[0]                                   # polygon / multipolygon: outer ring of the first part
+        coords = c if isinstance(c[0], list) else [c]
+        for r in p.get('_routes') or []:
+            if r.get('name') or r.get('ref'):
+                add(r.get('name') or r['ref'], 'hiking route', coords)
+        nm = p.get('name')
+        if not nm:
+            continue
+        hw = p.get('highway')
+        kind = (p.get('place') or ('trail' if hw in TRAIL_HW else None) or
+                (p['natural'] if p.get('natural') in ('peak', 'saddle', 'spring', 'cave_entrance', 'cliff', 'ridge', 'valley', 'water') else None) or
+                (p['tourism'].replace('_', ' ') if p.get('tourism') in ('alpine_hut', 'wilderness_hut', 'viewpoint', 'camp_site', 'picnic_site') else None) or
+                (p['waterway'] if p.get('waterway') in ('river', 'stream', 'canal') else None) or
+                ('lake' if p.get('water') in ('lake', 'reservoir') else None) or
+                (p['amenity'].replace('_', ' ') if p.get('amenity') in ('shelter', 'place_of_worship', 'drinking_water') else None) or
+                (p['historic'] if p.get('historic') in ('ruins', 'monument', 'castle', 'archaeological_site') else None))
+        if kind:
+            add(nm, kind, coords, p.get('name:en', ''), p.get('ele'))
+    for h in out.values():
+        b = h['bbox']; h['lon'], h['lat'] = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
+    return list(out.values())
 
 
 # ---------------------------------------------------------------------------------------------------------- DEM

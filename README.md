@@ -61,7 +61,7 @@ python app.py
 ```
 
 1. Click the map (or drag the marker). The red rectangle shows exactly what the sheet will cover.
-2. Choose the title, scale (1:10 000 – 1:50 000), paper (A4 / A3) and orientation.
+2. Choose the title, scale (1:5 000 – 1:50 000), paper (A4 / A3) and orientation.
 3. Press **Generate PDF**. Sheets are saved in `output/`.
 
 To build a multi-sheet set, place several sheets so that their rectangles slightly overlap.

@@ -33,9 +33,9 @@ def fmt_h(hours):
     h, m = divmod(round(hours * 60), 60)
     return f'{h} h {m:02d}' if h else f'{m} min'
 
-KINDS = ('your track', 'marked route', 'path')  # order on the trail pages
+KINDS = ('your track', 'marked route', 'path', 'unnamed path')  # order on the trail pages
 TRAILS_PER_PAGE = {False: 4, True: 3}           # portrait, landscape
-MIN_ON_SHEET = {'your track': 1, 'marked route': 200, 'path': 1000}   # m on the sheet to get a profile
+MIN_ON_SHEET = {'your track': 1, 'marked route': 200, 'path': 1000, 'unnamed path': 1000}   # m on the sheet to get a profile
 
 
 def _chain(parts):
@@ -53,10 +53,11 @@ def _chain(parts):
     return out
 
 
-def _trail_data(G, frames, osm, dem, tracks):
+def _trail_data(G, frames, osm, dem, tracks, unnamed=False):
     """Every trail in the series area, resampled every STEP_M m: height (smoothed over ~100 m), gradient, SAC grade,
     faint-trail / steps flags and the sheets each sample lies on. Trails: your GPS tracks (whole), OSM marked hiking
-    routes and named paths (clipped to the area, 500 m margin)."""
+    routes and named paths (clipped to the area, 500 m margin). unnamed=True: also unnamed paths / tracks, one trail per
+    stretch between junctions that is >= 1 km in the area (for places like Kitka where OSM names nothing)."""
     import shapely
     from scipy.ndimage import uniform_filter1d
     E0, E1 = min(f[0] for f in frames) - 500, max(f[1] for f in frames) + 500
@@ -66,6 +67,7 @@ def _trail_data(G, frames, osm, dem, tracks):
         a = np.asarray(c, float); x, y = G.fwd.transform(a[:, 0], a[:, 1]); return np.column_stack([x, y])
     groups = {}             # (kind, key) -> (name, [xy arrays], clip to area?)
     tagged, tags = [], []   # OSM ways carrying difficulty info: (sac grade, faint, steps)
+    loose = []              # unnamed paths / tracks (only with unnamed=True)
     for k, t in enumerate(tracks):
         groups[('your track', k)] = (t.get('name') or f'Track {k + 1}',
                                      [fwd([(lo, la) for la, lo in sg]) for sg in t['segs'] if len(sg) > 1], False)
@@ -80,14 +82,24 @@ def _trail_data(G, frames, osm, dem, tracks):
             keys.append(('path', latin(p['name'])))
         tech = (SAC.get(p.get('sac_scale'), 0), p.get('trail_visibility') in ('bad', 'horrible', 'no'),
                 p.get('highway') == 'steps')
-        if keys or any(tech):
+        hw = p.get('highway')
+        free = unnamed and not keys and not p.get('name') and (hw in ('path', 'track', 'bridleway') or
+                                                              (hw == 'footway' and p.get('footway') not in ('sidewalk', 'crossing')))
+        if keys or any(tech) or free:
             xy = fwd(g['coordinates'])
+            if free: loose.append(LineString(xy))
             for key in keys:
                 groups.setdefault(key, (key[1], [], True))[1].append(xy)
             if any(tech):
                 tagged.append(LineString(xy)); tags.append(tech)
     tree, tags = (shapely.STRtree(tagged), np.array(tags, int)) if tagged else (None, None)
     area = box(E0, N0, E1, N1)
+    if loose:
+        geom = linemerge(MultiLineString(loose)).intersection(area)
+        runs = sorted((gm for gm in getattr(geom, 'geoms', [geom]) if gm.geom_type == 'LineString' and gm.length >= 1000),
+                      key=lambda gm: -gm.length)
+        for k, gm in enumerate(runs[:30], 1):
+            groups[('unnamed path', k)] = (f'Path {k}', [np.asarray(gm.coords)], False)
     out = []
     for (kind, _), (name, lines, clip) in groups.items():
         pieces = [np.asarray(l) for l in lines if len(l) > 1]
@@ -146,11 +158,11 @@ def _marks(trails, idx):
 
 
 def _dot(ax, x, y, key, PAL, ms, no=None, dx=0, dy=0, fs=5.5, **kw):
-    """Trail start / end dot, with its profile number."""
+    """Trail start / end dot, labelled P<profile number>: not checkpoint <n>, and not T as in SAC T1-T6."""
     ax.plot(x, y, 'o', ms=ms, color=PAL[key], mec=PAL['dot_edge'] if key == 'start' else ('white' if PAL['end'] != 'white' else 'black'),
             mew=0.7, **kw)
     if no is not None:
-        ax.text(x + dx, y + dy, str(no), fontsize=fs, fontweight='bold', color='black' if PAL['end'] == 'white' else PAL[key],
+        ax.text(x + dx, y + dy, f'P{no}', fontsize=fs, fontweight='bold', color='black' if PAL['end'] == 'white' else PAL[key],
                 ha='left', va='bottom', path_effects=[pe.withStroke(linewidth=1.6, foreground='white')], **kw)
 
 
@@ -175,7 +187,7 @@ def _trail_page(L, title, label, idx, labels, trails, PAL, k, no0=1):
         x = X0 + 27 + i * 20
         A.add_patch(Rectangle((x, y - 1.3), 5, 2.6, fc=c, ec='#666', lw=0.3)); A.text(x + 6, y, lab, fontsize=5.6, va='center')
     _dot(A, X0 + 151, y, 'start', PAL, 4); _dot(A, X0 + 155, y, 'end', PAL, 4)
-    A.text(X0 + 157.5, y, 'start / end on this sheet, numbered on the map' if PW > PH else 'start / end on sheet',
+    A.text(X0 + 157.5, y, 'start / end on this sheet, P1, P2… on the map' if PW > PH else 'start / end on sheet',
            fontsize=5.6, va='center')
     y -= 5
     x = X0
@@ -204,7 +216,7 @@ def _trail_page(L, title, label, idx, labels, trails, PAL, k, no0=1):
         if t['sac'].max(): tech.append(f"max T{t['sac'].max()}")
         if t['faint'].any(): tech.append(f"faint trail {t['faint'].sum() * STEP_M / 1000:.1f} km")
         if t['steps'].any(): tech.append(f"steps {t['steps'].sum() * STEP_M:.0f} m")
-        A.text(X0, y, (f"{no}.  {t['name'][:40]}  ({t['kind']})  ·  {t['km']:.1f} km  ↑ {up_a:.0f} m  ↓ {dn_a:.0f} m  ·  "
+        A.text(X0, y, (f"P{no}.  {t['name'][:40]}  ({t['kind']})  ·  {t['km']:.1f} km  ↑ {up_a:.0f} m  ↓ {dn_a:.0f} m  ·  "
                        f"≈ {fmt_h(hike_time(t['km'], up_a, dn_a))}  (reverse {fmt_h(hike_time(t['km'], dn_a, up_a))})"),
                fontsize=6.8, fontweight='bold', va='bottom')
         A.text(X0, y - 0.6, (f"On this sheet {km_s:.1f} km  ↑ {up_s:.0f} m  ↓ {dn_s:.0f} m  ≈ {fmt_h(hike_time(km_s, up_s, dn_s))}"
