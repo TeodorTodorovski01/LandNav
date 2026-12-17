@@ -43,6 +43,20 @@ Makes printable military-style land-nav / hiking maps (vector PDF, A4/A3) from r
 - `mapmaker/geo.py`: projections, MGRS, declination, Macedonian Cyrillic→Latin transliteration.
 - Search: `OsmDB.search()` (data.py) = in-memory index of named peaks/huts/places/trails/routes/water, Latin or Cyrillic,
   accents ignored, built at app start in a thread; `GET /api/search?q=`; box at top of the UI centres the sheet on a hit.
+- `clipboard` option (UI tick box, `--clipboard`): for sheets with trail pages, PDF order becomes map, trails 1, back
+  (legend page), trails 2 + credits, more trails. Same page count. Printed with the other flip edge (calendar style), so
+  backs come out upside down: lift sheet 1 over the clip and see its trails above sheet 2's legend. Legend page is laid
+  out bottom-up (legend, north diagram, romer low) since a half-lifted sheet shows the bottom first. Sheets with no trails
+  keep the normal front/back.
+- Walking-time ruler (`_timescale`, always on, under the romer): 15 / 30 / 60 min on path (4 km/h, DIN 33466) and
+  off-trail (2.4 km/h, Tobler × 0.6) at the sheet scale; marks that don't fit drop off (5 / 10 min at 1:5k).
+- Add-ons (`addons=`, UI tick boxes, `--addons a,b|all`; `mapmaker/addons.py`): pages after the last sheet, before the
+  route card, padded even. Field sheet: place index + water list (OSM, 8-figure refs, sheet no.), sun times 7 days
+  (offline NOAA calc, server time zone), slope gauge (contour gap per angle), mils protractor. Weather page
+  (`mapmaker/weather.py`, needs network, fails soft to an 'unavailable' box): NASA GIBS VIIRS NOAA-20 snow cover,
+  latest of the last 5 days, over Blue Marble relief + towns + sheet frames; forecast table in the top-right corner
+  from Open-Meteo ECMWF IFS 0.25° at the series centre. Copernicus HR-S&I had no usable WMS (2026-12). Tests fake
+  the network calls.
 - `unnamed` option (UI tick box, `--unnamed`): trail pages also for unnamed paths/tracks, one per >= 1 km stretch between junctions (Kitka has no named/marked trails in OSM).
 - 1:100k: 2 km grid (20 mm) + 1 km edge ticks, lighter hillshade/contours, no steep hatching above 1:50k.
 - Landmarks (`landmarks`, default on, `--no-landmarks`): purple ring (mono: dashed black) on far-visible points for

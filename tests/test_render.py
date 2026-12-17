@@ -59,6 +59,13 @@ def test_read_gpx_gz_zip():
     assert semicircles(2 ** 31) == 180
 
 
+def test_sun_times():
+    import datetime as dt
+    from mapmaker.weather import sun_times
+    utc = [t.astimezone(dt.timezone.utc) for t in sun_times(41.9981, 21.4254, dt.date(2026, 12, 20))]
+    assert [f'{t:%H:%M}' for t in utc[1:3]] in (['05:58', '15:05'], ['05:57', '15:05'], ['05:58', '15:04']), utc   # Open-Meteo: 06:58 / 16:05 CET
+
+
 def test_hike_time_and_grades():
     assert abs(hike_time(8, 0, 0) - 2) < 1e-9                 # DIN 33466: 4 km/h on the flat
     assert abs(hike_time(4, 600, 0) - 2.5) < 1e-9             # 2 h up + half of 1 h flat
@@ -82,31 +89,39 @@ def test_render_series():
         return
     from mapmaker.data import Dem, OsmDB
     osm, dem = OsmDB(os.path.join(ROOT, 'data', 'osm.sqlite')), Dem(os.path.join(ROOT, 'data', 'dem'))
+    import datetime as dt
+    from mapmaker import addons as AD, weather as W
+    W.forecast = lambda lat, lon, ele: dict(fetched='test', hourly=dict(snow_depth=[0.12]), daily=dict(
+        time=[f'2026-12-{d}' for d in range(18, 25)], weather_code=[3, 71, 0, 45, 61, 95, None],
+        **{k: [1.5] * 7 for k in W.DAILY[1:]}))                # no network in tests
+    W.snow = lambda bbox, size, end, days=5: (np.dstack([np.full(size[::-1] + (3,), 200, np.uint8),
+                                                         (np.arange(size[0]) % 2 * 255).astype(np.uint8)[None, :].repeat(size[1], 0)]), end, end)
+    W.relief = lambda bbox, size: None
     out = tempfile.mkdtemp()
-    cases = [  # scale, orientation, mono, sheets
-        (10000, 'portrait', False, [(0, 0), (1, 0), (0, -1), (1, -1)]),
-        (25000, 'landscape', True, [(0, 0), (0, 1)]),
-        (5000, 'landscape', True, [(0, 0), (1, 0)]),
+    cases = [  # scale, orientation, mono, sheets, clipboard
+        (10000, 'portrait', False, [(0, 0), (1, 0), (0, -1), (1, -1)], True),
+        (25000, 'landscape', True, [(0, 0), (0, 1)], True),
+        (5000, 'landscape', True, [(0, 0), (1, 0)], False),
     ]
-    for scale, orient, mono, sheets in cases:
+    for scale, orient, mono, sheets, clipboard in cases:
         pdf = os.path.join(out, f'{scale}{orient}.pdf')
         info = render(LAT, LON, osm, dem, pdf, scale=scale, orientation=orient, title='Vodno Krstovar Test Sheet 7',
-                      fields=True, fences=True, mono=mono, sheets=sheets, magnorth=True, steep=True,  # every option: legend fits
+                      fields=True, fences=True, mono=mono, sheets=sheets, magnorth=True, steep=True, clipboard=clipboard, addons=AD.ADDONS if mono else (),  # every option: legend fits
                       tracks=[read_track(GPX, 'a.gpx')],
                       checkpoints=[(41.9640, 21.3930), (41.9660, 21.3990), (41.90, 21.30)])   # 3rd is off every sheet
         pages = len(re.findall(rb'/Type\s*/Page(?!s)', open(pdf, 'rb').read()))
         assert pages == info['pages'] and pages % 2 == 1, pages      # sheets keep even page counts, + route card
         assert info['trails_png'], 'the GPS track crosses sheet 1: it needs a trail page'
         assert info['trails_sac'], 'Vodno paths carry OSM sac_scale: some trail must show a SAC grade'
-        assert len(info['pngs']) == len(sheets)
+        assert len(info['pngs']) == len(sheets) and len(info['add_pngs']) == (2 if mono else 0)
         assert [c['n'] for c in info['checkpoints']] == [1, 2]
-        for png in info['pngs'] + [info['back_png'], info['route_png'], info['trails_png']]:
+        for png in info['pngs'] + info['add_pngs'] + [info['back_png'], info['route_png'], info['trails_png']]:
             # closer than 6 mm and print dialogs shrink the page, which breaks the scale
             assert min(edge_mm(png)) >= 6, (png, edge_mm(png))
             if mono:
                 rgb = np.asarray(Image.open(png).convert('RGB')).astype(int)
                 assert np.abs(np.diff(rgb, axis=2)).max() <= 2, f'colour left in B&W: {png}'
-        print(f'  1:{scale} {orient} {"B&W" if mono else "colour"} x{len(sheets)}: ok  ({out})')
+        print(f'  1:{scale} {orient} {"B&W" if mono else "colour"} x{len(sheets)}{" clipboard" if clipboard else ""}: ok  ({out})')
 
 
 

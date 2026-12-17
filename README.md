@@ -79,6 +79,8 @@ python cli.py --lat 41.9651 --lon 21.3949 --scale 10000 --orient portrait --titl
 | scale | 1:10 000 for hiking detail, 1:25 000 standard military/land-nav, 1:50 000 overview |
 | tree correction | Copernicus measures the tops of trees, not the ground; woods are lowered by this many metres (default 5, 0 = off) |
 | contour interval | automatic: 10 m (index 50 m) up to 1:30 000, 20 m above that |
+| add-on pages | place index, water points, sun times, slope gauge, mils protractor, weather (forecast + satellite snow map, needs internet). `--addons all` |
+| clipboard mode | trails on the back of each map, legend on the next sheet (`--clipboard`). Print flip-up: long edge for landscape, short edge for portrait |
 
 ## Printing
 

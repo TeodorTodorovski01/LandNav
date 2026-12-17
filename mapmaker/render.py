@@ -16,6 +16,7 @@ from matplotlib.path import Path
 from scipy.ndimage import gaussian_filter, maximum_filter, minimum_filter
 from shapely.geometry import LineString, box, shape
 
+from . import addons as AD
 from .geo import Grid, declination, deg_min, latin, mgrs, mils
 from .trails import KINDS, MIN_ON_SHEET, STEP_M, TRAILS_PER_PAGE, _dot, _marks, _trail_data, _trail_page, fmt_h, hike_time
 
@@ -44,6 +45,10 @@ MONO = dict(wood='#dcdcdc', scrub='white', scrub_ec='#555', orch_ec='#555', buil
             sac={1: '#e0e0e0', 2: '#8a8a8a', 3: '#8a8a8a', 4: '#3c3c3c', 5: '#3c3c3c', 6: '#3c3c3c'})
 HALO = [pe.withStroke(linewidth=1.7, foreground='white')]
 HALO_S = [pe.withStroke(linewidth=1.2, foreground='white')]
+
+
+def contour_interval(scale):
+    return 10 if scale <= 30000 else 20 if scale <= SMALL else 50 if scale <= 100000 else 100
 
 
 def short_name(name):
@@ -171,11 +176,16 @@ def _draw_overview(fig, rect, ov, frames, labels, cur, PAL):
 
 def render(lat, lon, osm, dem, out_pdf, scale=25000, paper='A4', orientation='landscape', title=None,
            canopy=5.0, when=None, preview_dpi=130, fields=False, fences=False, mono=False, checkpoints=(),
-           sheets=((0, 0),), tracks=(), magnorth=False, steep=False, places=True, unnamed=False, landmarks=True):
+           sheets=((0, 0),), tracks=(), magnorth=False, steep=False, places=True, unnamed=False, landmarks=True,
+           clipboard=False, addons=()):
     """Render a series of sheets into one PDF: per sheet front, back, then trail-profile pages (padded to an even
     count for duplex), and a last route-card page if there are 2+ checkpoints. PNG previews: every front (name.png, or name_<sheet no>.png for a series), the first
     back (name_back.png) and the route card (name_route.png).
-    tracks: [{'name': str, 'segs': [[[lat, lon], ...], ...]}, ...]"""
+    tracks: [{'name': str, 'segs': [[[lat, lon], ...], ...]}, ...]
+    clipboard: sheets with trails go map, trails 1, legend page, trails 2 + credits, more trails: printed flip-up
+    (calendar style), sheet 1 lifted over the clip shows its back (trails) above sheet 2's front (legend).
+    addons: any of AD.ADDONS. Field sheet (index/water/sun/slope/protractor) and weather page go before the route
+    card, padded to an even count. Weather needs network; offline it prints an 'unavailable' box."""
     sheets = sorted({(int(c), int(r)) for c, r in sheets}, key=lambda s: (-s[1], s[0]))   # north->south, west->east
     labels = sheet_numbers(sheets)
     Ls = [layout(lat, lon, scale, paper, orientation, c, r) for c, r in sheets]
@@ -194,30 +204,50 @@ def render(lat, lon, osm, dem, out_pdf, scale=25000, paper='A4', orientation='la
     tp = [math.ceil(len(on) / TRAILS_PER_PAGE[L['PW'] > L['PH']]) for on, L in zip(per_sheet, Ls)]
     tp = [n + n % 2 for n in tp]
     starts = list(np.cumsum([1] + [2 + n for n in tp])[:-1])
-    total = sum(2 + n for n in tp) + has_card
+    field, wx = any(a in addons for a in AD.FIELD), 'weather' in addons
+    n_add = field + wx + (field + wx) % 2
+    total = sum(2 + n for n in tp) + n_add + has_card
     base = out_pdf[:-4]
-    pngs, first, route_png, trails_png = [], None, None, None
+    pngs, first, route_png, trails_png, add_pngs, rows = [], None, None, None, [], []
     with PdfPages(out_pdf) as pdf:
         for i, (L, lab) in enumerate(zip(Ls, labels), 1):
+            cb = clipboard and tp[i - 1] > 0
             front, back, info = _sheet(L, lat, lon, osm, dem, title, canopy, when or dt.date.today(), fields, fences,
                                        mono, checkpoints, paper, lab, sheets, frames, ov, page_no=int(starts[i - 1]),
                                        trail_pages=tp[i - 1], total_pages=total, labels=labels, tracks=tracks,
-                                       magnorth=magnorth, steep=steep, places=places, landmarks=landmarks, has_card=has_card, trail_marks=_marks(per_sheet[i - 1], i - 1))
-            pdf.savefig(front); pdf.savefig(back)
+                                       magnorth=magnorth, steep=steep, places=places, landmarks=landmarks, has_card=has_card, trail_marks=_marks(per_sheet[i - 1], i - 1), clipboard=cb, flip_up=clipboard)
+            pdf.savefig(front)
+            if not cb: pdf.savefig(back)
             pngs.append(f'{base}.png' if len(sheets) == 1 else f'{base}_{lab}.png')
             front.savefig(pngs[-1], dpi=preview_dpi)
             if i == 1:
                 back.savefig(base + '_back.png', dpi=preview_dpi)
-            plt.close(front); plt.close(back)
+            plt.close(front)
+            rows += AD.entries(info.pop('points'), lab, G)
             first = first or dict(info, corners=L['corners'], frame=list(frames[0]))
             k = TRAILS_PER_PAGE[L['PW'] > L['PH']]
             for j in range(tp[i - 1]):
                 chunk = per_sheet[i - 1][j * k:(j + 1) * k]
                 fig = _trail_page(L, title, lab, i - 1, labels, chunk, PAL, j + 1, j * k + 1)
+                if cb and j == 1: _credits(fig.axes[0], 14, osm)
                 pdf.savefig(fig)
+                if cb and j == 0: pdf.savefig(back)
                 if chunk and not trails_png:
                     trails_png = base + '_trails.png'; fig.savefig(trails_png, dpi=preview_dpi)
                 plt.close(fig)
+            plt.close(back)
+        if n_add:
+            clat, clon = np.mean([c[0] for L in Ls for c in L['corners']]), np.mean([c[1] for L in Ls for c in L['corners']])
+            day = when or dt.date.today()
+            figs = []
+            if field: figs.append(('field', AD.field_page(Ls[0], title, scale, contour_interval(scale), AD.merge(rows), clat, clon, day, addons, mono)))
+            if wx:
+                ele = float(np.nan_to_num(dem.sample(np.array([clon]), np.array([clat]))[0]))
+                figs.append(('weather', AD.weather_page(Ls[0], title, [L['corners'] for L in Ls], labels, clat, clon, ele, osm, day, mono)))
+            for name, fig in figs:
+                pdf.savefig(fig); add_pngs.append(f'{base}_{name}.png'); fig.savefig(add_pngs[-1], dpi=preview_dpi); plt.close(fig)
+            if len(figs) % 2:
+                fig = _trail_page(Ls[0], title, labels[0], 0, labels, [], PAL, 1, 1); pdf.savefig(fig); plt.close(fig)   # blank
         if has_card:
             card = _route_card(Ls[0], title, dem, checkpoints, first['gma'], PAL)
             pdf.savefig(card); route_png = base + '_route.png'
@@ -230,7 +260,33 @@ def render(lat, lon, osm, dem, out_pdf, scale=25000, paper='A4', orientation='la
             m = mgrs(la, lo, 5)
             cps.append(dict(n=k, ref=f'{m[3:5]} {m[5:9]} {m[10:14]}', sheets=on))
     return dict(first, pdf=out_pdf, png=pngs[0], pngs=pngs, back_png=base + '_back.png', route_png=route_png,
-                trails_png=trails_png, trails_sac=any(t['sac'].any() for t in trails), pages=total, sheets=len(sheets), checkpoints=cps)
+                trails_png=trails_png, add_pngs=add_pngs, trails_sac=any(t['sac'].any() for t in trails), pages=total, sheets=len(sheets), checkpoints=cps)
+
+
+def _credits(A, x0, osm):
+    A.text(x0, 12, (f"© OpenStreetMap contributors (ODbL), data {osm.timestamp}.  Relief: Copernicus DEM GLO-30 © DLR e.V. 2010-2014, "
+                    f"© Airbus DS 2014-2018, provided under COPERNICUS by the EU and ESA.\n"
+                    f"Not an official map; verify on the ground."),
+           fontsize=5.2, va='bottom', linespacing=1.5, color='#333')
+
+
+def _timescale(A, x0, y0, scale, x1):
+    """Walking-time ruler (about 12 mm tall): how far 15 / 30 / 60 min take you on flat ground at the sheet scale.
+    Segments 0-15, 15-30, 30-60 min, so they differ in length. Marks past x1 drop off; 5 / 10 min if 15 does not fit."""
+    bx, y = x0 + 27, y0 + 5.8
+    fit = lambda t: bx + 4.0 * t / 60 * 1e6 / scale <= x1          # same marks on both rows: the faster one decides
+    marks = [t for t in (15, 30, 60) if fit(t)] or [t for t in (5, 10) if fit(t)]
+    for name, v in (('Path / road  4 km/h', 4.0), ('Off-trail  2.4 km/h', 2.4)):
+        mm = lambda t: v * t / 60 * 1e6 / scale
+        if marks:
+            A.text(x0, y, name, fontsize=5.4, va='center')
+            for k, (a, b) in enumerate(zip([0] + marks, marks)):
+                A.add_patch(Rectangle((bx + mm(a), y - 0.6), mm(b) - mm(a), 1.2, fc='white' if k % 2 else 'black', ec='black', lw=0.35))
+            for t in [0] + marks:
+                A.text(bx + mm(t), y + 1.0, '1 h' if t == 60 else f'{t} min' if t == marks[0] else f'{t}', fontsize=4.8, ha='center', va='bottom')
+        y -= 4.5
+    A.text(x0, y0 + 9.6, 'WALKING TIME on flat ground (path: DIN 33466; off-trail: Tobler, × 0.6).  Climb: 15 min per 75 m up '
+           'or 125 m down; with both, take the larger time + half the smaller.', fontsize=5.4, va='bottom', color='#333')
 
 
 def _romer(A, x0, y0, scale):
@@ -319,7 +375,7 @@ def _route_card(L, title, dem, checkpoints, gma, PAL):
 
 
 def _sheet(L, lat, lon, osm, dem, title, canopy, when, fields, fences, mono, checkpoints, paper, sheet_no, series,
-           frames, ov, page_no=1, trail_pages=0, total_pages=2, labels=(1,), tracks=(), magnorth=False, steep=False, places=True, landmarks=True, has_card=False, trail_marks=()):
+           frames, ov, page_no=1, trail_pages=0, total_pages=2, labels=(1,), tracks=(), magnorth=False, steep=False, places=True, landmarks=True, has_card=False, trail_marks=(), clipboard=False, flip_up=False):
     n_sheets = len(series)
     PAL = MONO if mono else COLOR
     C_WOOD, C_SCRUB, C_BUILT, C_CONT, C_WATER = PAL['wood'], PAL['scrub'], PAL['built'], PAL['cont'], PAL['water']
@@ -327,7 +383,7 @@ def _sheet(L, lat, lon, osm, dem, title, canopy, when, fields, fences, mono, che
     PW, PH, MW, MH, scale = L['PW'], L['PH'], L['MW'], L['MH'], L['scale']
     K = scale / 25000                       # symbol offsets below were designed in metres at 1:25 000
     RES = max(4.0, scale / 2500)
-    CI = 10 if scale <= 30000 else 20 if scale <= SMALL else 50 if scale <= 100000 else 100
+    CI = contour_interval(scale)
     GS = 10000 if scale > 100000 else 2000 if scale > SMALL else 1000   # grid square, m: 20 mm at 1:100k, 40 mm at 1:250k
     steep = steep and scale <= SMALL            # hatching is noise at overview scales
     MX0, MY0 = (PW - MW) / 2, BAND
@@ -787,7 +843,7 @@ def _sheet(L, lat, lon, osm, dem, title, canopy, when, fields, fences, mono, che
         P.text(xx, by0 + 1.7, fmt(v) if i in (0, 6) else (f'{v:g}' if v < 1000 else f'{v / 1000:g}'), fontsize=4.6, ha='center', va='bottom')
     P.text(MX0 + MW, yb, (f"1 : {sc}  ·  1 mm = {fmt(scale / 1000)}  ·  contours {CI} m  ·  "
                           f"MAG → GRID {'+' if add_mag else '−'} {gm} mils\n"
-                          f"Print at 100 %  ·  © OpenStreetMap contributors, Copernicus DEM  ·  legend on back"),
+                          f"Print at 100 %  ·  © OpenStreetMap contributors, Copernicus DEM  ·  {'flip up: trails, legend' if clipboard else 'legend on back'}"),
            fontsize=5.0, ha='right', va='center', linespacing=1.5)
 
     # ------------------------------------------------------------------ back: everything else
@@ -802,7 +858,8 @@ def _sheet(L, lat, lon, osm, dem, title, canopy, when, fields, fences, mono, che
            f'sheet centre {clat:.5f}° N {clon:.5f}° E  ·  OSM data {osm.timestamp}  ·  made {when:%Y-%m-%d}',
            fontsize=6.2, va='top', color='#333')
 
-    LX, LY, STEP, PER_COL, CW = X0, PH - 36, 3.5, 18, 46     # 18 x 3.5 mm: same height as 17 x 3.7
+    # clipboard: legend + north diagram at the bottom, the part seen first when the sheet above is half lifted
+    LX, LY, STEP, PER_COL, CW = X0, 115 if clipboard else PH - 36, 3.5, 18, 46     # 18 x 3.5 mm: same height as 17 x 3.7
     B.text(LX, LY + 4, 'LEGEND', fontsize=7.5, fontweight='bold', va='center')
     st = {'c': 0, 'r': 0}
 
@@ -958,7 +1015,7 @@ def _sheet(L, lat, lon, osm, dem, title, canopy, when, fields, fences, mono, che
         exn, exe, exnm = 'Sheet centre', (E0 + E1) / 2, (N0 + N1) / 2
     lo_x, la_x = G.inv.transform(exe, exnm)
     mg = mgrs(la_x, lo_x, 5); gz, sq, e5, n5 = mg[:3], mg[3:5], mg[5:10], mg[10:15]
-    GY0 = notes_y - 13
+    GY0 = PH - 36 if clipboard else notes_y - 13
     B.text(LX, GY0 + 4, 'GRID REFERENCE', fontsize=7.5, fontweight='bold', va='center')
     other = [f"1:{r // 1000}k {'÷' if r > scale else '×'} {max(r, scale) / min(r, scale):g}"
              for r in (10000, 25000, 50000) if r != scale]          # e.g. no 1:5 000 ruler: read the 1:10k one, halve it
@@ -984,24 +1041,28 @@ def _sheet(L, lat, lon, osm, dem, title, canopy, when, fields, fences, mono, che
     PY0 = GY0 - 30
     land = PW > PH
     B.text(LX, PY0 + 4, 'PRINTING', fontsize=7.5, fontweight='bold', va='center')
-    B.text(LX, PY0, (f"Paper: {paper} {'landscape' if land else 'portrait'}, double-sided, flip on {'short' if land else 'long'} edge.\n"
+    # flip_up: whole PDF is clipboard, so no-trail sheets in it get the same duplex setting
+    flip = ('long' if land else 'short') if flip_up else ('short' if land else 'long')
+    B.text(LX, PY0, (f"Paper: {paper} {'landscape' if land else 'portrait'}, double-sided, flip on {flip} edge"
+                     + (".\nBacks come out upside down: read them with the sheet flipped up over the clip" if flip_up else '') + ".\n"
                      f"Scale: 100 % / actual size, no 'fit to page'.  Check: {sq_chk} on the front.\n"
                      f"This PDF: {n_sheets} sheet{'s' if n_sheets > 1 else ''}, {total_pages} pages"
                      + (f"; last page = route card (one side)" if has_card else '') + ".  "
-                     f"This sheet: page {page_no} (front), {page_no + 1} (back)"
-                     + (f", {page_no + 2}–{page_no + 1 + trail_pages} trail profiles" if trail_pages else '') + ".\n"
-                     f"Test-print one sheet first."),
+                     + (f"This sheet: page {page_no} map, {page_no + 1} trails, {page_no + 2} this page, {page_no + 3}"
+                        + (f"–{page_no + 1 + trail_pages}" if trail_pages > 2 else '') + " more trails, credits.\n" if clipboard else
+                        f"This sheet: page {page_no} (front), {page_no + 1} (back)"
+                        + (f", {page_no + 2}–{page_no + 1 + trail_pages} trail profiles" if trail_pages else '') + ".\n")
+                     + f"Test-print one sheet first."),
            fontsize=5.8, va='top', linespacing=1.45)
     if ov:      # landscape: right column under the north diagram; portrait: full width under the printing notes
-        x, y0, x1, y1 = (NX, 36, PW - 14, LY - 40) if land else (X0, 36, PW - 14, PY0 - 26)
+        y0 = LY + 14 if clipboard else 50
+        x, y0, x1, y1 = ((NX + 26 if clipboard else NX, y0, PW - 14, PH - 36 if clipboard else LY - 40) if land else (X0, y0, PW - 14, PY0 - 26))
         B.text(x, y1 + 4, f'SHEET LAYOUT  ·  this is sheet {sheet_no}', fontsize=7.5, fontweight='bold', va='center')
         _draw_overview(bfig, [x / PW, y0 / PH, (x1 - x) / PW, (y1 - y0) / PH], ov, frames, labels, sheet_no, PAL)
 
-    _romer(B, X0, 21, scale)
-    B.text(X0, 12, (f"© OpenStreetMap contributors (ODbL), data {osm.timestamp}.  Relief: Copernicus DEM GLO-30 © DLR e.V. 2010-2014, "
-                    f"© Airbus DS 2014-2018, provided under COPERNICUS by the EU and ESA.\n"
-                    f"Not an official map; verify on the ground."),
-           fontsize=5.2, va='bottom', linespacing=1.5, color='#333')
+    _timescale(B, X0, 12 if clipboard else 21, scale, PW - 14)
+    _romer(B, X0, 26 if clipboard else 35, scale)
+    if not clipboard: _credits(B, X0, osm)
 
-    return fig, bfig, dict(declination=dec, gma=gma, grid_mag_mils=gm, spots=len(spots), features=len(feats),
+    return fig, bfig, dict(points=[p for p in points if inframe(p[1], p[2])], declination=dec, gma=gma, grid_mag_mils=gm, spots=len(spots), features=len(feats),
                            osm_date=osm.timestamp)

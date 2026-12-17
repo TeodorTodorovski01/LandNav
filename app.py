@@ -9,6 +9,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from mapmaker.addons import ADDONS
 from mapmaker.data import Dem, OsmDB
 from mapmaker.render import layout, render
 from mapmaker.tracks import read_track
@@ -46,6 +47,8 @@ class Req(BaseModel):
     magnorth: bool = False
     steep: bool = False
     unnamed: bool = False                        # trail pages for unnamed paths / tracks too
+    clipboard: bool = False                      # trails on the map's back, legend on the next sheet
+    addons: list[str] = []                       # add-on pages, names from mapmaker.addons.ADDONS
     landmarks: bool = True                       # ring far-visible landmarks for resection
     places: bool = True                          # town / village / district names
 
@@ -84,7 +87,8 @@ def do_render(r: Req):
             info = render(r.lat, r.lon, osm, dem, pdf, scale=r.scale, paper=r.paper, orientation=r.orientation,
                           title=r.title, canopy=r.canopy, fields=r.fields, fences=r.fences, mono=r.mono,
                           checkpoints=r.checkpoints, sheets=r.sheets, tracks=[t.model_dump() for t in r.tracks],
-                          magnorth=r.magnorth, steep=r.steep, places=r.places, unnamed=r.unnamed, landmarks=r.landmarks)
+                          magnorth=r.magnorth, steep=r.steep, places=r.places, unnamed=r.unnamed, landmarks=r.landmarks, clipboard=r.clipboard,
+                          addons=[a for a in r.addons if a in ADDONS])
         except Exception as ex:
             raise HTTPException(500, f'{type(ex).__name__}: {ex}')
     url = lambda p: '/output/' + os.path.basename(p)
