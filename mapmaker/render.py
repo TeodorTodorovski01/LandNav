@@ -230,22 +230,26 @@ def render(lat, lon, osm, dem, out_pdf, scale=25000, paper='A4', orientation='la
         per_sheet.append(on[:2 * TRAILS_PER_PAGE[Ls[i]['PW'] > Ls[i]['PH']]])
     # pages per sheet: front, back, profile pages, padded to an even count so double-sided printing stays aligned
     tp = [math.ceil(len(on) / TRAILS_PER_PAGE[L['PW'] > L['PH']]) for on, L in zip(per_sheet, Ls)]
-    tp = [n + n % 2 for n in tp]
-    starts = list(np.cumsum([1] + [2 + n for n in tp])[:-1])
+    # legend page only once, with sheet 1: [map, legend, trails], later sheets [map, trails]; each padded even for duplex
+    tp = [n + (n + (i > 0)) % 2 for i, n in enumerate(tp)]
+    group = [2 + tp[0]] + [1 + n for n in tp[1:]]
+    starts = list(np.cumsum([1] + group)[:-1])
+    others = '; '.join(f'sheet {lab} p{s}–{s + g - 1}' for lab, s, g in zip(labels[1:], starts[1:], group[1:]))
     field, wx = any(a in addons for a in AD.FIELD), 'weather' in addons
     n_add = field + wx + (field + wx) % 2
-    total = sum(2 + n for n in tp) + n_add + has_card
+    total = sum(group) + n_add + has_card
     base = out_pdf[:-4]
     pngs, first, route_png, trails_png, add_pngs, rows = [], None, None, None, [], []
     with PdfPages(out_pdf) as pdf:
         for i, (L, lab) in enumerate(zip(Ls, labels), 1):
-            cb = clipboard and tp[i - 1] > 0
+            cb, legend = clipboard and tp[i - 1] > 0, i == 1
             front, back, info = _sheet(L, lat, lon, osm, dem, title, canopy, when or dt.date.today(), fields, fences,
                                        mono, checkpoints, paper, lab, sheets, frames, ov, page_no=int(starts[i - 1]),
                                        trail_pages=tp[i - 1], total_pages=total, labels=labels, tracks=tracks,
-                                       magnorth=magnorth, steep=steep, places=places, landmarks=landmarks, has_card=has_card, trail_marks=_marks(per_sheet[i - 1], i - 1), clipboard=cb, flip_up=clipboard)
+                                       magnorth=magnorth, steep=steep, places=places, landmarks=landmarks, has_card=has_card, trail_marks=_marks(per_sheet[i - 1], i - 1), clipboard=cb, flip_up=clipboard,
+                                       legend_sheet=None if legend else labels[0], others=others)
             pdf.savefig(front)
-            if not cb: pdf.savefig(back)
+            if legend and not cb: pdf.savefig(back)
             pngs.append(f'{base}.png' if len(sheets) == 1 else f'{base}_{lab}.png')
             front.savefig(pngs[-1], dpi=preview_dpi)
             if i == 1:
@@ -257,9 +261,9 @@ def render(lat, lon, osm, dem, out_pdf, scale=25000, paper='A4', orientation='la
             for j in range(tp[i - 1]):
                 chunk = per_sheet[i - 1][j * k:(j + 1) * k]
                 fig = _trail_page(L, title, lab, i - 1, labels, chunk, PAL, j + 1, j * k + 1)
-                if cb and j == 1: _credits(fig.axes[0], 14, osm)
+                if legend and cb and j == 1: _credits(fig.axes[0], 14, osm)
                 pdf.savefig(fig)
-                if cb and j == 0: pdf.savefig(back)
+                if legend and cb and j == 0: pdf.savefig(back)
                 if chunk and not trails_png:
                     trails_png = base + '_trails.png'; fig.savefig(trails_png, dpi=preview_dpi)
                 plt.close(fig)
@@ -405,7 +409,8 @@ def _route_card(L, title, dem, checkpoints, gma, PAL):
 
 
 def _sheet(L, lat, lon, osm, dem, title, canopy, when, fields, fences, mono, checkpoints, paper, sheet_no, series,
-           frames, ov, page_no=1, trail_pages=0, total_pages=2, labels=(1,), tracks=(), magnorth=False, steep=False, places=True, landmarks=True, has_card=False, trail_marks=(), clipboard=False, flip_up=False):
+           frames, ov, page_no=1, trail_pages=0, total_pages=2, labels=(1,), tracks=(), magnorth=False, steep=False, places=True, landmarks=True, has_card=False, trail_marks=(), clipboard=False, flip_up=False,
+           legend_sheet=None, others=''):
     n_sheets = len(series)
     PAL = MONO if mono else COLOR
     C_WOOD, C_SCRUB, C_BUILT, C_CONT, C_WATER = PAL['wood'], PAL['scrub'], PAL['built'], PAL['cont'], PAL['water']
@@ -873,7 +878,7 @@ def _sheet(L, lat, lon, osm, dem, title, canopy, when, fields, fences, mono, che
         P.text(xx, by0 + 1.7, fmt(v) if i in (0, 6) else (f'{v:g}' if v < 1000 else f'{v / 1000:g}'), fontsize=4.6, ha='center', va='bottom')
     P.text(MX0 + MW, yb, (f"1 : {sc}  ·  1 mm = {fmt(scale / 1000)}  ·  contours {CI} m  ·  "
                           f"MAG → GRID {'+' if add_mag else '−'} {gm} mils\n"
-                          f"Print at 100 %  ·  © OpenStreetMap contributors, Copernicus DEM  ·  {'flip up: trails, legend' if clipboard else 'legend on back'}"),
+                          f"Print at 100 %  ·  © OpenStreetMap contributors, Copernicus DEM  ·  {f'legend on sheet {legend_sheet}' if legend_sheet else 'flip up: trails, legend' if clipboard else 'legend on back'}"),
            fontsize=5.0, ha='right', va='center', linespacing=1.5)
 
     # ------------------------------------------------------------------ back: everything else
@@ -1082,6 +1087,7 @@ def _sheet(L, lat, lon, osm, dem, title, canopy, when, fields, fences, mono, che
                         + (f"–{page_no + 1 + trail_pages}" if trail_pages > 2 else '') + " more trails, credits.\n" if clipboard else
                         f"This sheet: page {page_no} (front), {page_no + 1} (back)"
                         + (f", {page_no + 2}–{page_no + 1 + trail_pages} trail profiles" if trail_pages else '') + ".\n")
+                     + (f"Legend is printed once. Other sheets (map front, trails back): {others}.\n" if others else '')
                      + f"Test-print one sheet first."),
            fontsize=5.8, va='top', linespacing=1.45)
     if ov:      # landscape: right column under the north diagram; portrait: full width under the printing notes

@@ -17,7 +17,7 @@ Makes printable military-style land-nav / hiking maps (vector PDF, A4/A3) from r
   Symbol offsets are written in metres at 1:25 000 and scaled by `K = scale/25000`. Paper margins: `SIDE, BAND, TOP`.
   Contour interval is 10 m up to 1:30 000, otherwise 20 m. At 1:7 500 and larger (`FINE`, i.e. the 1:5 000 option)
   the sheet covers only ~1.4 km, so thin 100 m grid lines + edge digits are added, each 50 m index contour is labelled every
-  ~60 mm along its length, the grid-ref example and print check use 100 m squares (20 mm), and trail minimum lengths shrink with the scale. Frame size is rounded DOWN to 10 m. Each sheet is 2 PDF pages: front = map + one info row
+  ~60 mm along its length, the grid-ref example and print check use 100 m squares (20 mm), and trail minimum lengths shrink with the scale. Frame size is rounded DOWN to 10 m. Legend page printed once per series (with sheet 1); sheets 2+ are map front + trails back ("legend on sheet 1"), padded even. Sheet 1 is 2 PDF pages: front = map + one info row
   (short name, scale bar, GMA); back = full name, legend, north diagram, grid-ref how-to (with a line to convert 1:10k/25k/50k ruler readings), credits. Front ink must stay
   >= 6 mm from the paper edge (else print dialogs "fit to page" and the scale breaks). `render(sheets=[(col,row)...])`
   makes a series in one PDF; neighbours overlap 1 cm; front shows a small sheet-layout diagram, back an overview map
