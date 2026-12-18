@@ -68,6 +68,7 @@ Makes printable military-style land-nav / hiking maps (vector PDF, A4/A3) from r
 - `app.py`: FastAPI. `GET /api/footprint`, `POST /api/render`, serves `static/index.html` (Leaflet: click to place the sheet, red rectangle = exact footprint).
 - `cli.py`: command-line render.
 - `examples/`: Vodno sheets made in the chat (1:10 000 ×3 portrait, 1:25 000 ×2 landscape: Matka–Kale and Krstovar–Sredno Vodno).
+  `examples/feature_*.jpg`: README pictures of each page type (1:10k Krstovar demo, Dec 2026).
 
 ## Decisions made so far
 - 1:25 000 is the standard. 1:10 000 portrait is for the Vodno hikes (sheets West / Centre / East with 60 m overlap).
